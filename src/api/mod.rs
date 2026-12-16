@@ -5,12 +5,16 @@ use axum::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
-use crate::domain::{AppError, CreatePaymentRequest, Payment};
+use crate::{
+    AppState,
+    domain::{AppError, CreatePaymentRequest, Payment},
+    providers::BankOutcome,
+};
 
 pub async fn create_payment(
-    State(pool): State<PgPool>,
+    State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<CreatePaymentRequest>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
@@ -24,11 +28,13 @@ pub async fn create_payment(
 
     //Basic input validation
     let mut payload = payload;
+
     payload.currency = payload.currency.trim().to_ascii_uppercase();
+
     if payload.amount <= 0 {
         return Err(AppError::Validation("amount must be greater than 0".into()));
     }
-    if payload.currency.len() != 3 {
+    if payload.currency.len() != 3 || !payload.currency.bytes().all(|b| b.is_ascii_alphabetic()) {
         return Err(AppError::Validation(
             "currency must be a 3-letter ISO code".into(),
         ));
@@ -38,7 +44,7 @@ pub async fn create_payment(
     let req_bytes = serde_json::to_vec(&payload).unwrap();
     let request_hash = hex::encode(Sha256::digest(&req_bytes));
 
-    let mut tx = pool.begin().await?;
+    let mut tx = state.pool.begin().await?;
 
     //Try to claim the idempotency key atomically
     let inserted = sqlx::query(
@@ -90,7 +96,7 @@ pub async fn create_payment(
     }
 
     // 6. Create the payment in PENDING state
-    let payment: Payment = sqlx::query_as(
+    let pending_payment: Payment = sqlx::query_as(
         r#"
         INSERT INTO payments (merchant_id, amount, currency, status)
         VALUES ($1, $2, $3, 'PENDING')
@@ -99,11 +105,66 @@ pub async fn create_payment(
     )
     .bind(payload.merchant_id)
     .bind(payload.amount)
-    .bind(payload.currency.to_uppercase())
+    .bind(&payload.currency)
     .fetch_one(&mut *tx)
     .await?;
 
-    let response_json = serde_json::to_value(&payment).unwrap();
+    tx.commit().await?;
+
+    // EXTERNAL CALL (No DB transaction held)
+    let outcome = state
+        .bank_client
+        .authorize(
+            pending_payment.id,
+            pending_payment.amount,
+            &pending_payment.currency,
+        )
+        .await;
+
+    let mut tx = state.pool.begin().await?;
+
+    let (http_status, final_payment): (StatusCode, Payment) = match outcome {
+        BankOutcome::Authorized { bank_tx_id } => {
+            let p: Payment = sqlx::query_as(
+                r#"
+                UPDATE payments
+                SET status = 'AUTHORIZED', external_bank_id = $1, updated_at = NOW()
+                WHERE id = $2
+                RETURNING id, merchant_id, amount, currency, status, external_bank_id, failure_reason, created_at, updated_at
+                "#,
+            )
+            .bind(bank_tx_id)
+            .bind(pending_payment.id)
+            .fetch_one(&mut *tx)
+            .await?;
+            (StatusCode::CREATED, p)
+        }
+        BankOutcome::Declined { bank_tx_id, reason } => {
+            let p: Payment = sqlx::query_as(
+                r#"
+                UPDATE payments
+                SET status = 'FAILED', external_bank_id = $1, failure_reason = $2, updated_at = NOW()
+                WHERE id = $3
+                RETURNING id, merchant_id, amount, currency, status, external_bank_id, failure_reason, created_at, updated_at
+                "#,
+            )
+            .bind(bank_tx_id)
+            .bind(reason)
+            .bind(pending_payment.id)
+            .fetch_one(&mut *tx)
+            .await?;
+            (StatusCode::CREATED, p)
+        }
+        BankOutcome::TimeoutOrUnavailable(err_msg) => {
+            tracing::warn!(
+                "Bank timeout/error for payment {}: {}. Leaving in PENDING for reconciliation.",
+                pending_payment.id,
+                err_msg
+            );
+            (StatusCode::ACCEPTED, pending_payment)
+        }
+    };
+    let response_json = serde_json::to_value(&final_payment).unwrap();
 
     // 7. Save the response to the idempotency record
     sqlx::query(
@@ -113,7 +174,7 @@ pub async fn create_payment(
         WHERE merchant_id = $3 AND idempotency_key = $4
         "#,
     )
-    .bind(StatusCode::CREATED.as_u16() as i16)
+    .bind(http_status.as_u16() as i16)
     .bind(&response_json)
     .bind(payload.merchant_id)
     .bind(&idempotency_key)
@@ -122,5 +183,5 @@ pub async fn create_payment(
 
     tx.commit().await?;
 
-    Ok((StatusCode::CREATED, Json(response_json)))
+    Ok((http_status, Json(response_json)))
 }
