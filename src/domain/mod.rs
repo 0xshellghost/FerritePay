@@ -6,6 +6,7 @@ use axum::{
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -14,14 +15,17 @@ use uuid::Uuid;
 #[sqlx(type_name = "payment_status", rename_all = "SCREAMING_SNAKE_CASE")]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PaymentStatus {
+    Created,
     Pending,
-    Completed,
+    Authorized,
+    Captured,
     Failed,
+    Refunded,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreatePaymentRequest {
-    pub merchant_id: String,
+    pub merchant_id: Uuid,
     pub amount: i64,
     pub currency: String,
 }
@@ -40,32 +44,36 @@ pub struct Payment {
 
 #[derive(Error, Debug)]
 pub enum AppError {
+    #[error("Missing required header: {0}")]
+    MissingHeader(String),
+    #[error("Validation error: {0}")]
+    Validation(String),
+    #[error("Idempotency conflict: {0}")]
+    Conflict(String),
+    #[error("Unprocessable entity: {0}")]
+    Unprocessable(String),
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("Redis error: {0}")]
     Redis(#[from] redis::RedisError),
-    #[error("Invalid input: {0}")]
-    InvalidInput(String),
-    #[error("Missing required header: {0}")]
-    MissingRequiredHeader(String),
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, error_message) = match self {
-            AppError::Database(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Database error".to_string()),
-            AppError::Redis(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Redis error".to_string()),
-            AppError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg),
-            AppError::MissingRequiredHeader(header) => (
-                StatusCode::BAD_REQUEST,
-                format!("Missing required header: {}", header),
-            ),
+        let (status, message) = match self {
+            AppError::MissingHeader(m) | AppError::Validation(m) => (StatusCode::BAD_REQUEST, m),
+            AppError::Conflict(m) => (StatusCode::CONFLICT, m),
+            AppError::Unprocessable(m) => (StatusCode::UNPROCESSABLE_ENTITY, m),
+            AppError::Database(e) => {
+                tracing::error!("DB error: {:?}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".into())
+            }
+            AppError::Redis(e) => {
+                tracing::error!("Redis error: {:?}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".into())
+            }
         };
 
-        let body = Json(serde_json::json!({
-            "error": error_message,
-        }));
-
-        (status, body).into_response()
+        (status, Json(json!({ "error": message }))).into_response()
     }
-}   
+}  

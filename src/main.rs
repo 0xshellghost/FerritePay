@@ -1,4 +1,6 @@
-use axum::{routing::get, Json, Router};
+mod api;
+mod domain;
+use axum::{routing::{get,post}, Json, Router};
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use std::env;
@@ -17,8 +19,14 @@ async fn main() {
 
     tracing::info!("Connected to PostgreSQL");
 
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("Failed to run database migrations");
+
     let app = Router::new()
         .route("/health", get(health_check))
+        .route("/v1/payments", post(api::create_payment))
         .with_state(pool);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
