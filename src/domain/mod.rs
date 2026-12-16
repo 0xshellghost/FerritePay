@@ -1,7 +1,7 @@
 use axum::{
+    Json,
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
 };
 
 use chrono::{DateTime, Utc};
@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use uuid::Uuid;
-
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, sqlx::Type)]
 #[sqlx(type_name = "payment_status", rename_all = "SCREAMING_SNAKE_CASE")]
@@ -60,20 +59,28 @@ pub enum AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            AppError::MissingHeader(m) | AppError::Validation(m) => (StatusCode::BAD_REQUEST, m),
-            AppError::Conflict(m) => (StatusCode::CONFLICT, m),
-            AppError::Unprocessable(m) => (StatusCode::UNPROCESSABLE_ENTITY, m),
+        let (status, message) = match &self {
+            AppError::MissingHeader(_) | AppError::Validation(_) => {
+                (StatusCode::BAD_REQUEST, self.to_string())
+            }
+            AppError::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),
+            AppError::Unprocessable(_) => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
             AppError::Database(e) => {
                 tracing::error!("DB error: {:?}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".into())
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error".into(),
+                )
             }
             AppError::Redis(e) => {
                 tracing::error!("Redis error: {:?}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".into())
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error".into(),
+                )
             }
         };
 
         (status, Json(json!({ "error": message }))).into_response()
     }
-}  
+}

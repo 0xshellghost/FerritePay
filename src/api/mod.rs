@@ -1,7 +1,7 @@
 use axum::{
+    Json,
     extract::State,
     http::{HeaderMap, StatusCode},
-    Json,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -23,11 +23,15 @@ pub async fn create_payment(
         .to_string();
 
     //Basic input validation
+    let mut payload = payload;
+    payload.currency = payload.currency.trim().to_ascii_uppercase();
     if payload.amount <= 0 {
         return Err(AppError::Validation("amount must be greater than 0".into()));
     }
     if payload.currency.len() != 3 {
-        return Err(AppError::Validation("currency must be a 3-letter ISO code".into()));
+        return Err(AppError::Validation(
+            "currency must be a 3-letter ISO code".into(),
+        ));
     }
 
     //Hash the request body to detect key reuse with different payloads

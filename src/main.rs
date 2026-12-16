@@ -1,7 +1,10 @@
 mod api;
 mod domain;
-use axum::{routing::{get,post}, Json, Router};
-use serde_json::{json, Value};
+use axum::{
+    Json, Router,
+    routing::{get, post},
+};
+use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use std::env;
 
@@ -29,9 +32,21 @@ async fn main() {
         .route("/v1/payments", post(api::create_payment))
         .with_state(pool);
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
-    tracing::info!("PaymentGateway listening on http://localhost:3000");
-    axum::serve(listener, app).await.unwrap();
+    let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+    let addr = format!("0.0.0.0:{}", port);
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+
+    tracing::info!("PaymentGateway listening on http://{}", addr);
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            tokio::signal::ctrl_c()
+                .await
+                .expect("Failed to install Ctrl+C handler");
+            tracing::info!("Shutting down gracefully...");
+        })
+        .await
+        .unwrap();
 }
 
 async fn health_check() -> Json<Value> {
