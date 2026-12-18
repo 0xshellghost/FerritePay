@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,8 @@ async fn main() {
         .route("/capture", post(capture))
         .route("/refund", post(refund))
         .route("/status/{payment_id}", get(get_status))
+        .route("/webhooks/receive", post(receive_webhook))
+        .route("/webhooks/fail", post(fail_webhook))
         .with_state(store);
 
     let addr = "0.0.0.0:4000";
@@ -173,4 +175,26 @@ async fn get_status(
         .cloned()
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn receive_webhook(headers: HeaderMap, body: String) -> StatusCode {
+    let event = headers
+        .get("X-Webhook-Event")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-");
+    let sig = headers
+        .get("X-Webhook-Signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-");
+    tracing::info!("Webhook received: event={event} signature={sig} body={body}");
+    StatusCode::OK
+}
+
+async fn fail_webhook(headers: HeaderMap) -> StatusCode {
+    let event = headers
+        .get("X-Webhook-Event")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-");
+    tracing::warn!("Simulated webhook receiver failure (500) for event={event}");
+    StatusCode::INTERNAL_SERVER_ERROR
 }
