@@ -33,6 +33,7 @@ struct BankResponse {
 pub enum BankOutcome {
     Authorized { bank_tx_id: String },
     Declined { bank_tx_id: String, reason: String },
+    Rejected(String),
     TimeoutOrUnavailable(String),
 }
 
@@ -77,15 +78,10 @@ impl MockBankClient {
             .map_err(|e| format!("Invalid bank response: {e}"))
     }
 
-    pub async fn authorize(&self, payment_id: Uuid, amount: i64, currency: &str) -> BankOutcome {
-        let url = format!("{}/authorize", self.base_url.trim_end_matches('/'));
-        let body = AuthorizeRequest {
-            payment_id,
-            amount,
-            currency: currency.to_string(),
-        };
+    async fn post_json<T: Serialize>(&self, path: &str, body: &T) -> BankOutcome {
+        let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
 
-        match self.client.post(&url).json(&body).send().await {
+        match self.client.post(&url).json(body).send().await {
             Ok(resp) if resp.status().is_success() => {
                 match Self::decode_bank_response(resp).await {
                     Ok(outcome) => outcome,
@@ -93,10 +89,28 @@ impl MockBankClient {
                 }
             }
             Ok(resp) => {
-                BankOutcome::TimeoutOrUnavailable(format!("Bank returned HTTP {}", resp.status()))
+                let status = resp.status();
+                let is_transient = status.is_server_error()
+                    || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+                let msg = format!("Bank returned HTTP {status}");
+                if is_transient {
+                    BankOutcome::TimeoutOrUnavailable(msg)
+                } else {
+                    BankOutcome::Rejected(msg)
+                }
             }
             Err(e) => BankOutcome::TimeoutOrUnavailable(format!("Bank request failed: {e}")),
         }
+    }
+
+    pub async fn authorize(&self, payment_id: Uuid, amount: i64, currency: &str) -> BankOutcome {
+        let body = AuthorizeRequest {
+            payment_id,
+            amount,
+            currency: currency.to_string(),
+        };
+        self.post_json("/authorize", &body).await
     }
 
     pub async fn get_status(&self, payment_id: Uuid) -> BankStatusLookup {
@@ -118,9 +132,9 @@ impl MockBankClient {
                     Ok(BankOutcome::Declined { bank_tx_id, reason }) => {
                         BankStatusLookup::Declined { bank_tx_id, reason }
                     }
-                    Ok(BankOutcome::TimeoutOrUnavailable(msg)) | Err(msg) => {
-                        BankStatusLookup::TransientError(msg)
-                    }
+                    Ok(BankOutcome::Rejected(msg))
+                    | Ok(BankOutcome::TimeoutOrUnavailable(msg))
+                    | Err(msg) => BankStatusLookup::TransientError(msg),
                 }
             }
             Ok(resp) => {

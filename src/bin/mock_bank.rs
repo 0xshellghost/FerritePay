@@ -12,10 +12,12 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum BankStatus {
     Authorized,
+    Captured,
+    Refunded,
     Declined,
 }
 
@@ -24,6 +26,11 @@ struct AuthorizeRequest {
     payment_id: Uuid,
     amount: i64,
     currency: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PaymentActionRequest {
+    payment_id: Uuid,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,6 +51,8 @@ async fn main() {
 
     let app = Router::new()
         .route("/authorize", post(authorize))
+        .route("/capture", post(capture))
+        .route("/refund", post(refund))
         .route("/status/{payment_id}", get(get_status))
         .with_state(store);
 
@@ -102,6 +111,55 @@ async fn authorize(
     }
 
     (StatusCode::OK, Json(response))
+}
+
+async fn capture(
+    State(store): State<BankStore>,
+    Json(req): Json<PaymentActionRequest>,
+) -> Result<Json<BankResponse>, StatusCode> {
+    transition_payment(
+        &store,
+        req.payment_id,
+        BankStatus::Authorized,
+        BankStatus::Captured,
+    )
+}
+
+async fn refund(
+    State(store): State<BankStore>,
+    Json(req): Json<PaymentActionRequest>,
+) -> Result<Json<BankResponse>, StatusCode> {
+    transition_payment(
+        &store,
+        req.payment_id,
+        BankStatus::Captured,
+        BankStatus::Refunded,
+    )
+}
+
+fn transition_payment(
+    store: &BankStore,
+    payment_id: Uuid,
+    expected_from: BankStatus,
+    target_status: BankStatus,
+) -> Result<Json<BankResponse>, StatusCode> {
+    let mut guard = store.write().unwrap();
+    let entry = guard.get_mut(&payment_id).ok_or(StatusCode::NOT_FOUND)?;
+
+    if entry.status == target_status {
+        return Ok(Json(entry.clone()));
+    }
+    if entry.status != expected_from {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    entry.status = target_status;
+    tracing::info!(
+        "Mock Bank transitioned payment_id={} -> {:?}",
+        payment_id,
+        entry.status
+    );
+    Ok(Json(entry.clone()))
 }
 
 async fn get_status(

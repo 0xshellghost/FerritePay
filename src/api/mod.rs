@@ -146,6 +146,18 @@ pub async fn create_payment(
             )
             .await?,
         ),
+        BankOutcome::Rejected(err_msg) => (
+            StatusCode::CREATED,
+            settle_or_fetch(
+                &mut tx,
+                pending_payment,
+                PaymentStatus::Failed,
+                None,
+                Some(&err_msg),
+                "payment.failed",
+            )
+            .await?,
+        ),
         BankOutcome::TimeoutOrUnavailable(err_msg) => {
             tracing::warn!(
                 "Bank timeout/error for payment {}: {}. Leaving in PENDING for reconciliation.",
