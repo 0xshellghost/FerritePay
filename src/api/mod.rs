@@ -161,6 +161,9 @@ pub async fn create_payment(
         BankOutcome::TimeoutOrUnavailable(err_msg)
         | BankOutcome::Captured {
             bank_tx_id: err_msg,
+        }
+        | BankOutcome::Refunded {
+            bank_tx_id: err_msg,
         } => {
             tracing::warn!(
                 "Bank timeout/unexpected response for payment {}: {}. Leaving in PENDING for reconciliation.",
@@ -279,6 +282,21 @@ pub async fn capture_payment(
             .await?;
 
     Ok(Json(captured))
+}
+
+pub async fn refund_payment(
+    State(state): State<AppState>,
+    Path(payment_id): Path<Uuid>,
+) -> Result<Json<Payment>, AppError> {
+    ensure_payment_status(&state.pool, payment_id, PaymentStatus::Captured, "refund").await?;
+
+    match state.bank_client.refund(payment_id).await {
+        BankOutcome::Refunded { .. } => {}
+        other => return Err(map_bank_action_error("refund", other)),
+    }
+
+    let refunded = db::payments::refund_captured_payment(&state.pool, payment_id).await?;
+    Ok(Json(refunded))
 }
 
 pub async fn get_payment_ledger(

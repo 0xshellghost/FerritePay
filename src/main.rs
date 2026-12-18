@@ -68,6 +68,7 @@ async fn main() {
         .route("/v1/payments", post(api::create_payment))
         .route("/v1/payments/{id}", get(api::get_payment))
         .route("/v1/payments/{id}/capture", post(api::capture_payment))
+        .route("/v1/payments/{id}/refund", post(api::refund_payment))
         .route("/v1/payments/{id}/ledger", get(api::get_payment_ledger))
         .route("/v1/accounts/{id}/balance", get(api::get_account_balance))
         .route(

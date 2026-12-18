@@ -1,4 +1,4 @@
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::domain::{AccountBalance, AppError, EntryDirection, LedgerEntry, Payment};
@@ -77,6 +77,23 @@ pub fn build_capture_legs(
 
     validate_balanced(&legs)?;
     Ok(legs)
+}
+
+pub fn reverse_legs(entries: &[LedgerLeg]) -> Result<Vec<LedgerLeg>, AppError> {
+    let reversed: Vec<LedgerLeg> = entries
+        .iter()
+        .map(|e| LedgerLeg {
+            account_id: e.account_id,
+            direction: match e.direction {
+                EntryDirection::Debit => EntryDirection::Credit,
+                EntryDirection::Credit => EntryDirection::Debit,
+            },
+            amount: e.amount,
+        })
+        .collect();
+
+    validate_balanced(&reversed)?;
+    Ok(reversed)
 }
 
 pub fn validate_balanced(legs: &[LedgerLeg]) -> Result<(), AppError> {
@@ -197,6 +214,42 @@ pub async fn post_capture_entries(
     insert_legs(tx, payment.id, &legs).await
 }
 
+pub async fn post_refund_entries(
+    tx: &mut Transaction<'_, Postgres>,
+    payment: &Payment,
+) -> Result<Uuid, AppError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT account_id, direction, amount
+        FROM ledger_entries
+        WHERE payment_id = $1
+        ORDER BY created_at ASC
+        "#,
+    )
+    .bind(payment.id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    if rows.is_empty() {
+        return Err(AppError::Conflict(format!(
+            "No capture ledger entries found to reverse for payment {}",
+            payment.id
+        )));
+    }
+
+    let original_legs: Vec<LedgerLeg> = rows
+        .into_iter()
+        .map(|row| LedgerLeg {
+            account_id: row.get("account_id"),
+            direction: row.get("direction"),
+            amount: row.get("amount"),
+        })
+        .collect();
+
+    let reversed = reverse_legs(&original_legs)?;
+    insert_legs(tx, payment.id, &reversed).await
+}
+
 pub async fn fetch_entries_by_payment(
     pool: &PgPool,
     payment_id: Uuid,
@@ -293,6 +346,32 @@ mod tests {
         assert_eq!(legs.len(), 2);
         assert_eq!(legs[0].amount, 10);
         assert_eq!(legs[1].amount, 10);
+    }
+
+    #[test]
+    fn reverses_capture_legs_for_refund_with_zero_net_balance() {
+        let clearing = Uuid::new_v4();
+        let merchant = Uuid::new_v4();
+        let fee_acc = Uuid::new_v4();
+
+        let capture = build_capture_legs(clearing, merchant, Some(fee_acc), 10_000, 250).unwrap();
+        let refund = reverse_legs(&capture).unwrap();
+
+        let net_for = |acct: Uuid| -> i64 {
+            capture
+                .iter()
+                .chain(refund.iter())
+                .filter(|l| l.account_id == acct)
+                .map(|l| match l.direction {
+                    EntryDirection::Credit => l.amount,
+                    EntryDirection::Debit => -l.amount,
+                })
+                .sum()
+        };
+
+        assert_eq!(net_for(clearing), 0);
+        assert_eq!(net_for(merchant), 0);
+        assert_eq!(net_for(fee_acc), 0);
     }
 
     #[test]

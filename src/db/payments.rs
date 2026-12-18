@@ -166,6 +166,36 @@ pub async fn capture_authorized_payment(
     Ok(payment)
 }
 
+pub async fn refund_captured_payment(pool: &PgPool, payment_id: Uuid) -> Result<Payment, AppError> {
+    let mut tx = pool.begin().await?;
+
+    let updated: Option<Payment> = sqlx::query_as(
+        r#"
+        UPDATE payments
+        SET status = 'REFUNDED', updated_at = NOW()
+        WHERE id = $1 AND status = 'CAPTURED'
+        RETURNING id, merchant_id, amount, currency, status, external_bank_id, failure_reason, created_at, updated_at
+        "#,
+    )
+    .bind(payment_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let payment = match updated {
+        Some(p) => p,
+        None => {
+            return Err(transition_error(&mut *tx, payment_id, "refund").await?);
+        }
+    };
+
+    ledger::post_refund_entries(&mut tx, &payment).await?;
+    let payload = serde_json::to_value(&payment)?;
+    outbox::insert_event(&mut *tx, payment.id, "payment.refunded", &payload).await?;
+
+    tx.commit().await?;
+    Ok(payment)
+}
+
 async fn transition_error<'e, E>(
     executor: E,
     payment_id: Uuid,
