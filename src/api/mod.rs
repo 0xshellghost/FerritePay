@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::{
     AppState,
     db::{self, idempotency::ClaimResult},
-    domain::{AppError, CreatePaymentRequest, Payment, PaymentStatus},
+    domain::{AccountBalance, AppError, CreatePaymentRequest, LedgerEntry, Payment, PaymentStatus},
     providers::BankOutcome,
 };
 
@@ -158,9 +158,12 @@ pub async fn create_payment(
             )
             .await?,
         ),
-        BankOutcome::TimeoutOrUnavailable(err_msg) => {
+        BankOutcome::TimeoutOrUnavailable(err_msg)
+        | BankOutcome::Captured {
+            bank_tx_id: err_msg,
+        } => {
             tracing::warn!(
-                "Bank timeout/error for payment {}: {}. Leaving in PENDING for reconciliation.",
+                "Bank timeout/unexpected response for payment {}: {}. Leaving in PENDING for reconciliation.",
                 pending_payment.id,
                 err_msg
             );
@@ -209,6 +212,40 @@ async fn settle_or_fetch(
     }
 }
 
+async fn ensure_payment_status(
+    pool: &sqlx::PgPool,
+    payment_id: Uuid,
+    expected: PaymentStatus,
+    action: &str,
+) -> Result<(), AppError> {
+    let existing = db::payments::fetch_by_id(pool, payment_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
+
+    if existing.status != expected {
+        return Err(AppError::Conflict(format!(
+            "Cannot {action} payment {payment_id} in status {:?}",
+            existing.status
+        )));
+    }
+    Ok(())
+}
+
+fn map_bank_action_error(action: &str, outcome: BankOutcome) -> AppError {
+    match outcome {
+        BankOutcome::Declined { reason, .. } => {
+            AppError::Unprocessable(format!("{action} declined by bank: {reason}"))
+        }
+        BankOutcome::Rejected(msg) => AppError::Conflict(format!("Bank rejected {action}: {msg}")),
+        BankOutcome::TimeoutOrUnavailable(msg) => {
+            AppError::BadGateway(format!("Bank unavailable during {action}: {msg}"))
+        }
+        other => AppError::BadGateway(format!(
+            "Unexpected bank outcome during {action}: {other:?}"
+        )),
+    }
+}
+
 pub async fn get_payment(
     State(state): State<AppState>,
     Path(payment_id): Path<Uuid>,
@@ -218,6 +255,66 @@ pub async fn get_payment(
         .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
 
     Ok(Json(payment))
+}
+
+pub async fn capture_payment(
+    State(state): State<AppState>,
+    Path(payment_id): Path<Uuid>,
+) -> Result<Json<Payment>, AppError> {
+    ensure_payment_status(
+        &state.pool,
+        payment_id,
+        PaymentStatus::Authorized,
+        "capture",
+    )
+    .await?;
+
+    match state.bank_client.capture(payment_id).await {
+        BankOutcome::Captured { .. } => {}
+        other => return Err(map_bank_action_error("capture", other)),
+    }
+
+    let captured =
+        db::payments::capture_authorized_payment(&state.pool, payment_id, state.platform_fee_bps)
+            .await?;
+
+    Ok(Json(captured))
+}
+
+pub async fn get_payment_ledger(
+    State(state): State<AppState>,
+    Path(payment_id): Path<Uuid>,
+) -> Result<Json<Vec<LedgerEntry>>, AppError> {
+    if db::payments::fetch_by_id(&state.pool, payment_id)
+        .await?
+        .is_none()
+    {
+        return Err(AppError::NotFound(format!(
+            "Payment {payment_id} not found"
+        )));
+    }
+
+    let entries = db::ledger::fetch_entries_by_payment(&state.pool, payment_id).await?;
+    Ok(Json(entries))
+}
+
+pub async fn get_account_balance(
+    State(state): State<AppState>,
+    Path(account_id): Path<Uuid>,
+) -> Result<Json<AccountBalance>, AppError> {
+    let balance = db::ledger::fetch_account_balance(&state.pool, account_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Account {account_id} not found")))?;
+
+    Ok(Json(balance))
+}
+
+pub async fn get_merchant_balances(
+    State(state): State<AppState>,
+    Path(merchant_id): Path<Uuid>,
+) -> Result<Json<Vec<AccountBalance>>, AppError> {
+    let balances = db::ledger::fetch_merchant_balances(&state.pool, merchant_id).await?;
+    Ok(Json(balances))
 }
 
 #[cfg(test)]

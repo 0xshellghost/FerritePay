@@ -17,6 +17,7 @@ use tokio::sync::watch;
 pub struct AppState {
     pub pool: PgPool,
     pub bank_client: MockBankClient,
+    pub platform_fee_bps: i64,
 }
 
 #[tokio::main]
@@ -27,6 +28,11 @@ async fn main() {
     let db_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     let mock_bank_url =
         env::var("MOCK_BANK_URL").unwrap_or_else(|_| "http://localhost:4000".to_string());
+    let platform_fee_bps = env::var("PLATFORM_FEE_BPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|bps| bps.clamp(0, 5_000))
+        .unwrap_or(200);
 
     let pool = PgPoolOptions::new()
         .max_connections(10)
@@ -51,12 +57,23 @@ async fn main() {
         shutdown_rx,
     ));
 
-    let state = AppState { pool, bank_client };
+    let state = AppState {
+        pool,
+        bank_client,
+        platform_fee_bps,
+    };
 
     let app = Router::new()
         .route("/health", get(health_check))
         .route("/v1/payments", post(api::create_payment))
         .route("/v1/payments/{id}", get(api::get_payment))
+        .route("/v1/payments/{id}/capture", post(api::capture_payment))
+        .route("/v1/payments/{id}/ledger", get(api::get_payment_ledger))
+        .route("/v1/accounts/{id}/balance", get(api::get_account_balance))
+        .route(
+            "/v1/merchants/{merchant_id}/balances",
+            get(api::get_merchant_balances),
+        )
         .with_state(state);
 
     let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());

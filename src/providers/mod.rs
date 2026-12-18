@@ -15,10 +15,16 @@ struct AuthorizeRequest {
     currency: String,
 }
 
+#[derive(Debug, Serialize)]
+struct PaymentActionRequest {
+    payment_id: Uuid,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 enum BankStatus {
     Authorized,
+    Captured,
     Declined,
 }
 
@@ -32,6 +38,7 @@ struct BankResponse {
 #[derive(Debug, PartialEq, Eq)]
 pub enum BankOutcome {
     Authorized { bank_tx_id: String },
+    Captured { bank_tx_id: String },
     Declined { bank_tx_id: String, reason: String },
     Rejected(String),
     TimeoutOrUnavailable(String),
@@ -49,6 +56,9 @@ impl From<BankResponse> for BankOutcome {
     fn from(data: BankResponse) -> Self {
         match data.status {
             BankStatus::Authorized => BankOutcome::Authorized {
+                bank_tx_id: data.bank_tx_id,
+            },
+            BankStatus::Captured => BankOutcome::Captured {
                 bank_tx_id: data.bank_tx_id,
             },
             BankStatus::Declined => BankOutcome::Declined {
@@ -113,6 +123,11 @@ impl MockBankClient {
         self.post_json("/authorize", &body).await
     }
 
+    pub async fn capture(&self, payment_id: Uuid) -> BankOutcome {
+        self.post_json("/capture", &PaymentActionRequest { payment_id })
+            .await
+    }
+
     pub async fn get_status(&self, payment_id: Uuid) -> BankStatusLookup {
         let url = format!(
             "{}/status/{}",
@@ -126,7 +141,8 @@ impl MockBankClient {
             }
             Ok(resp) if resp.status().is_success() => {
                 match Self::decode_bank_response(resp).await {
-                    Ok(BankOutcome::Authorized { bank_tx_id }) => {
+                    Ok(BankOutcome::Authorized { bank_tx_id })
+                    | Ok(BankOutcome::Captured { bank_tx_id }) => {
                         BankStatusLookup::Authorized { bank_tx_id }
                     }
                     Ok(BankOutcome::Declined { bank_tx_id, reason }) => {
@@ -150,15 +166,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_authorized_bank_response() {
-        let resp = BankResponse {
+    fn maps_authorized_and_capture_responses() {
+        let auth = BankResponse {
             bank_tx_id: "bnk_123".into(),
             status: BankStatus::Authorized,
             failure_reason: None,
         };
         assert_eq!(
-            BankOutcome::from(resp),
+            BankOutcome::from(auth),
             BankOutcome::Authorized {
+                bank_tx_id: "bnk_123".into()
+            }
+        );
+
+        let cap = BankResponse {
+            bank_tx_id: "bnk_123".into(),
+            status: BankStatus::Captured,
+            failure_reason: None,
+        };
+        assert_eq!(
+            BankOutcome::from(cap),
+            BankOutcome::Captured {
                 bank_tx_id: "bnk_123".into()
             }
         );
@@ -181,7 +209,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn client_queries_authorize_and_status_endpoints() {
+    async fn client_queries_authorize_capture_and_status_endpoints() {
         use axum::{
             Json, Router,
             extract::Path,
@@ -201,6 +229,17 @@ mod tests {
                         "payment_id": req["payment_id"],
                         "bank_tx_id": "bnk_auth",
                         "status": "AUTHORIZED",
+                        "failure_reason": null
+                    }))
+                }),
+            )
+            .route(
+                "/capture",
+                post(|Json(req): Json<serde_json::Value>| async move {
+                    Json(json!({
+                        "payment_id": req["payment_id"],
+                        "bank_tx_id": "bnk_auth",
+                        "status": "CAPTURED",
                         "failure_reason": null
                     }))
                 }),
@@ -231,6 +270,12 @@ mod tests {
         assert_eq!(
             client.authorize(known_id, 500, "USD").await,
             BankOutcome::Authorized {
+                bank_tx_id: "bnk_auth".into()
+            }
+        );
+        assert_eq!(
+            client.capture(known_id).await,
+            BankOutcome::Captured {
                 bank_tx_id: "bnk_auth".into()
             }
         );

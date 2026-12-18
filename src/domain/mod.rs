@@ -22,6 +22,14 @@ pub enum PaymentStatus {
     Refunded,
 }
 
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy, sqlx::Type)]
+#[sqlx(type_name = "entry_direction", rename_all = "SCREAMING_SNAKE_CASE")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EntryDirection {
+    Debit,
+    Credit,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreatePaymentRequest {
     pub merchant_id: Uuid,
@@ -42,6 +50,27 @@ pub struct Payment {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct LedgerEntry {
+    pub id: Uuid,
+    pub transaction_id: Uuid,
+    pub payment_id: Uuid,
+    pub account_id: Uuid,
+    pub direction: EntryDirection,
+    pub amount: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct AccountBalance {
+    pub account_id: Uuid,
+    pub name: String,
+    pub currency: String,
+    pub total_credits: i64,
+    pub total_debits: i64,
+    pub balance: i64,
+}
+
 #[derive(Error, Debug)]
 pub enum AppError {
     #[error("Missing required header: {0}")]
@@ -54,6 +83,8 @@ pub enum AppError {
     Conflict(String),
     #[error("Unprocessable entity: {0}")]
     Unprocessable(String),
+    #[error("Upstream bank error: {0}")]
+    BadGateway(String),
     #[error("Database error: {0}")]
     Database(#[from] sqlx::Error),
     #[error("Redis error: {0}")]
@@ -71,6 +102,7 @@ impl IntoResponse for AppError {
             AppError::NotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
             AppError::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),
             AppError::Unprocessable(_) => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
+            AppError::BadGateway(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             AppError::Database(e) => {
                 tracing::error!("DB error: {:?}", e);
                 (

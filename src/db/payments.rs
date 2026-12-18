@@ -3,7 +3,7 @@ use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
 use crate::{
-    db::outbox,
+    db::{ledger, outbox},
     domain::{AppError, Payment, PaymentStatus},
 };
 
@@ -130,4 +130,57 @@ pub async fn settle_pending_with_outbox(
         tx.commit().await?;
     }
     Ok(settled)
+}
+
+pub async fn capture_authorized_payment(
+    pool: &PgPool,
+    payment_id: Uuid,
+    fee_bps: i64,
+) -> Result<Payment, AppError> {
+    let mut tx = pool.begin().await?;
+
+    let updated: Option<Payment> = sqlx::query_as(
+        r#"
+        UPDATE payments
+        SET status = 'CAPTURED', updated_at = NOW()
+        WHERE id = $1 AND status = 'AUTHORIZED'
+        RETURNING id, merchant_id, amount, currency, status, external_bank_id, failure_reason, created_at, updated_at
+        "#,
+    )
+    .bind(payment_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let payment = match updated {
+        Some(p) => p,
+        None => {
+            return Err(transition_error(&mut *tx, payment_id, "capture").await?);
+        }
+    };
+
+    ledger::post_capture_entries(&mut tx, &payment, fee_bps).await?;
+    let payload = serde_json::to_value(&payment)?;
+    outbox::insert_event(&mut *tx, payment.id, "payment.captured", &payload).await?;
+
+    tx.commit().await?;
+    Ok(payment)
+}
+
+async fn transition_error<'e, E>(
+    executor: E,
+    payment_id: Uuid,
+    action: &str,
+) -> Result<AppError, sqlx::Error>
+where
+    E: PgExecutor<'e>,
+{
+    match fetch_by_id(executor, payment_id).await? {
+        None => Ok(AppError::NotFound(format!(
+            "Payment {payment_id} not found"
+        ))),
+        Some(existing) => Ok(AppError::Conflict(format!(
+            "Cannot {action} payment {payment_id} in status {:?}",
+            existing.status
+        ))),
+    }
 }
