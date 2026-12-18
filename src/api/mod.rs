@@ -1,5 +1,5 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
@@ -14,6 +14,7 @@ use crate::{
         AccountBalance, AppError, CreatePaymentRequest, LedgerEntry, MerchantWebhookInfo,
         OutboxEvent, Payment, PaymentStatus, UpsertWebhookRequest,
     },
+    middleware::{AuthPrincipal, ensure_merchant_access},
     providers::BankOutcome,
 };
 
@@ -41,6 +42,7 @@ fn hash_request(payload: &CreatePaymentRequest) -> Result<String, AppError> {
 
 pub async fn create_payment(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
     headers: HeaderMap,
     Json(payload): Json<CreatePaymentRequest>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
@@ -53,6 +55,7 @@ pub async fn create_payment(
         .to_string();
 
     let payload = validate_and_normalize_request(payload)?;
+    ensure_merchant_access(principal.as_deref(), payload.merchant_id)?;
     let request_hash = hash_request(&payload)?;
 
     let mut tx = state.pool.begin().await?;
@@ -223,10 +226,13 @@ async fn ensure_payment_status(
     payment_id: Uuid,
     expected: PaymentStatus,
     action: &str,
+    principal: Option<&AuthPrincipal>,
 ) -> Result<(), AppError> {
     let existing = db::payments::fetch_by_id(pool, payment_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
+
+    ensure_merchant_access(principal, existing.merchant_id)?;
 
     if existing.status != expected {
         return Err(AppError::Conflict(format!(
@@ -254,17 +260,20 @@ fn map_bank_action_error(action: &str, outcome: BankOutcome) -> AppError {
 
 pub async fn get_payment(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(payment_id): Path<Uuid>,
 ) -> Result<Json<Payment>, AppError> {
     let payment = db::payments::fetch_by_id(&state.pool, payment_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
 
+    ensure_merchant_access(principal.as_deref(), payment.merchant_id)?;
     Ok(Json(payment))
 }
 
 pub async fn capture_payment(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(payment_id): Path<Uuid>,
 ) -> Result<Json<Payment>, AppError> {
     ensure_payment_status(
@@ -272,6 +281,7 @@ pub async fn capture_payment(
         payment_id,
         PaymentStatus::Authorized,
         "capture",
+        principal.as_deref(),
     )
     .await?;
 
@@ -289,9 +299,17 @@ pub async fn capture_payment(
 
 pub async fn refund_payment(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(payment_id): Path<Uuid>,
 ) -> Result<Json<Payment>, AppError> {
-    ensure_payment_status(&state.pool, payment_id, PaymentStatus::Captured, "refund").await?;
+    ensure_payment_status(
+        &state.pool,
+        payment_id,
+        PaymentStatus::Captured,
+        "refund",
+        principal.as_deref(),
+    )
+    .await?;
 
     match state.bank_client.refund(payment_id).await {
         BankOutcome::Refunded { .. } => {}
@@ -304,16 +322,14 @@ pub async fn refund_payment(
 
 pub async fn get_payment_ledger(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(payment_id): Path<Uuid>,
 ) -> Result<Json<Vec<LedgerEntry>>, AppError> {
-    if db::payments::fetch_by_id(&state.pool, payment_id)
+    let payment = db::payments::fetch_by_id(&state.pool, payment_id)
         .await?
-        .is_none()
-    {
-        return Err(AppError::NotFound(format!(
-            "Payment {payment_id} not found"
-        )));
-    }
+        .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
+
+    ensure_merchant_access(principal.as_deref(), payment.merchant_id)?;
 
     let entries = db::ledger::fetch_entries_by_payment(&state.pool, payment_id).await?;
     Ok(Json(entries))
@@ -321,19 +337,31 @@ pub async fn get_payment_ledger(
 
 pub async fn get_account_balance(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(account_id): Path<Uuid>,
 ) -> Result<Json<AccountBalance>, AppError> {
     let balance = db::ledger::fetch_account_balance(&state.pool, account_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Account {account_id} not found")))?;
 
+    if let Some(Extension(p)) = principal
+        && let Some(allowed) = p.merchant_id
+        && !balance.name.starts_with(&format!("merchant_{allowed}_"))
+    {
+        return Err(AppError::Forbidden(
+            "API key does not have access to this account".into(),
+        ));
+    }
+
     Ok(Json(balance))
 }
 
 pub async fn get_merchant_balances(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(merchant_id): Path<Uuid>,
 ) -> Result<Json<Vec<AccountBalance>>, AppError> {
+    ensure_merchant_access(principal.as_deref(), merchant_id)?;
     let balances = db::ledger::fetch_merchant_balances(&state.pool, merchant_id).await?;
     Ok(Json(balances))
 }
@@ -359,9 +387,11 @@ fn validate_webhook_request(req: UpsertWebhookRequest) -> Result<UpsertWebhookRe
 
 pub async fn upsert_merchant_webhook(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(merchant_id): Path<Uuid>,
     Json(payload): Json<UpsertWebhookRequest>,
 ) -> Result<Json<MerchantWebhookInfo>, AppError> {
+    ensure_merchant_access(principal.as_deref(), merchant_id)?;
     let req = validate_webhook_request(payload)?;
     let info = db::outbox::upsert_merchant_webhook(
         &state.pool,
@@ -375,16 +405,14 @@ pub async fn upsert_merchant_webhook(
 
 pub async fn get_payment_outbox(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
     Path(payment_id): Path<Uuid>,
 ) -> Result<Json<Vec<OutboxEvent>>, AppError> {
-    if db::payments::fetch_by_id(&state.pool, payment_id)
+    let payment = db::payments::fetch_by_id(&state.pool, payment_id)
         .await?
-        .is_none()
-    {
-        return Err(AppError::NotFound(format!(
-            "Payment {payment_id} not found"
-        )));
-    }
+        .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
+
+    ensure_merchant_access(principal.as_deref(), payment.merchant_id)?;
 
     let events = db::outbox::fetch_events_by_payment(&state.pool, payment_id).await?;
     Ok(Json(events))
@@ -430,9 +458,33 @@ mod tests {
     }
 
     #[test]
-    fn app_error_maps_not_found_status() {
-        let resp = AppError::NotFound("Payment missing".into()).into_response();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    fn app_error_maps_http_statuses_and_retry_after() {
+        assert_eq!(
+            AppError::NotFound("Payment missing".into())
+                .into_response()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            AppError::Unauthorized("bad key".into())
+                .into_response()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            AppError::Forbidden("wrong merchant".into())
+                .into_response()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let limited = AppError::RateLimited {
+            message: "slow down".into(),
+            retry_after_secs: 42,
+        }
+        .into_response();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers().get("retry-after").unwrap(), "42");
     }
 
     #[test]

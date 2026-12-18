@@ -116,12 +116,21 @@ pub enum AppError {
     MissingHeader(String),
     #[error("Validation error: {0}")]
     Validation(String),
+    #[error("Unauthorized: {0}")]
+    Unauthorized(String),
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
     #[error("Not found: {0}")]
     NotFound(String),
     #[error("Idempotency conflict: {0}")]
     Conflict(String),
     #[error("Unprocessable entity: {0}")]
     Unprocessable(String),
+    #[error("Rate limit exceeded: {message}")]
+    RateLimited {
+        message: String,
+        retry_after_secs: u64,
+    },
     #[error("Upstream bank error: {0}")]
     BadGateway(String),
     #[error("Database error: {0}")]
@@ -134,13 +143,24 @@ pub enum AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        let mut retry_after: Option<u64> = None;
+
         let (status, message) = match &self {
             AppError::MissingHeader(_) | AppError::Validation(_) => {
                 (StatusCode::BAD_REQUEST, self.to_string())
             }
+            AppError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, self.to_string()),
+            AppError::Forbidden(_) => (StatusCode::FORBIDDEN, self.to_string()),
             AppError::NotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
             AppError::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),
             AppError::Unprocessable(_) => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
+            AppError::RateLimited {
+                message,
+                retry_after_secs,
+            } => {
+                retry_after = Some(*retry_after_secs);
+                (StatusCode::TOO_MANY_REQUESTS, message.clone())
+            }
             AppError::BadGateway(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             AppError::Database(e) => {
                 tracing::error!("DB error: {:?}", e);
@@ -165,6 +185,13 @@ impl IntoResponse for AppError {
             }
         };
 
-        (status, Json(json!({ "error": message }))).into_response()
+        let mut resp = (status, Json(json!({ "error": message }))).into_response();
+        if let Some(secs) = retry_after
+            && let Ok(val) = axum::http::HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, val);
+        }
+        resp
     }
 }

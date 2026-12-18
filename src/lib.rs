@@ -1,0 +1,91 @@
+pub mod api;
+pub mod db;
+pub mod domain;
+pub mod middleware;
+pub mod providers;
+pub mod rate_limit;
+pub mod workers;
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    middleware::{from_fn, from_fn_with_state},
+    routing::{get, post, put},
+};
+use middleware::AuthConfig;
+use providers::MockBankClient;
+use rate_limit::RateLimiter;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub bank_client: MockBankClient,
+    pub rate_limiter: RateLimiter,
+    pub auth_config: AuthConfig,
+    pub platform_fee_bps: i64,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let v1_routes = Router::new()
+        .route("/v1/payments", post(api::create_payment))
+        .route("/v1/payments/{id}", get(api::get_payment))
+        .route("/v1/payments/{id}/capture", post(api::capture_payment))
+        .route("/v1/payments/{id}/refund", post(api::refund_payment))
+        .route("/v1/payments/{id}/ledger", get(api::get_payment_ledger))
+        .route("/v1/payments/{id}/outbox", get(api::get_payment_outbox))
+        .route("/v1/accounts/{id}/balance", get(api::get_account_balance))
+        .route(
+            "/v1/merchants/{merchant_id}/balances",
+            get(api::get_merchant_balances),
+        )
+        .route(
+            "/v1/merchants/{merchant_id}/webhook",
+            put(api::upsert_merchant_webhook),
+        )
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            middleware::rate_limit_requests,
+        ))
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            middleware::require_api_key,
+        ));
+
+    Router::new()
+        .route("/health", get(health_check))
+        .route("/ready", get(readiness_check))
+        .merge(v1_routes)
+        .layer(from_fn(middleware::request_tracing))
+        .with_state(state)
+}
+
+async fn health_check() -> Json<Value> {
+    Json(json!({ "status": "ok", "service": "PaymentGateway" }))
+}
+
+async fn readiness_check(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    let pg_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&state.pool)
+        .await
+        .is_ok();
+    let redis_ok = state.rate_limiter.ping().await.is_ok();
+
+    let ready = pg_ok && redis_ok;
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    (
+        status,
+        Json(json!({
+            "status": if ready { "ready" } else { "not_ready" },
+            "postgres": if pg_ok { "ok" } else { "error" },
+            "redis": if redis_ok { "ok" } else { "error" },
+        })),
+    )
+}

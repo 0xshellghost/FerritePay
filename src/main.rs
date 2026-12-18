@@ -1,24 +1,13 @@
-mod api;
-mod db;
-mod domain;
-mod providers;
-mod workers;
-use axum::{
-    Json, Router,
-    routing::{get, post, put},
+use paymentgateway::{
+    AppState, build_router,
+    middleware::AuthConfig,
+    providers::MockBankClient,
+    rate_limit::{RateLimitConfig, RateLimiter},
+    workers,
 };
-use providers::MockBankClient;
-use serde_json::{Value, json};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use std::env;
 use tokio::sync::watch;
-
-#[derive(Clone)]
-pub struct AppState {
-    pub pool: PgPool,
-    pub bank_client: MockBankClient,
-    pub platform_fee_bps: i64,
-}
 
 #[tokio::main]
 async fn main() {
@@ -26,6 +15,7 @@ async fn main() {
     tracing_subscriber::fmt::init();
 
     let db_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let redis_url = env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
     let mock_bank_url =
         env::var("MOCK_BANK_URL").unwrap_or_else(|_| "http://localhost:4000".to_string());
     let platform_fee_bps = env::var("PLATFORM_FEE_BPS")
@@ -47,6 +37,13 @@ async fn main() {
         .await
         .expect("Failed to run database migrations");
 
+    let rate_limiter = RateLimiter::from_url(Some(&redis_url), RateLimitConfig::from_env())
+        .expect("Invalid REDIS_URL");
+    let auth_config = AuthConfig::from_env();
+    if !auth_config.is_enabled() {
+        tracing::warn!("API_KEYS is not set; running in open dev auth mode");
+    }
+
     let bank_client = MockBankClient::new(mock_bank_url);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -66,27 +63,12 @@ async fn main() {
     let state = AppState {
         pool,
         bank_client,
+        rate_limiter,
+        auth_config,
         platform_fee_bps,
     };
 
-    let app = Router::new()
-        .route("/health", get(health_check))
-        .route("/v1/payments", post(api::create_payment))
-        .route("/v1/payments/{id}", get(api::get_payment))
-        .route("/v1/payments/{id}/capture", post(api::capture_payment))
-        .route("/v1/payments/{id}/refund", post(api::refund_payment))
-        .route("/v1/payments/{id}/ledger", get(api::get_payment_ledger))
-        .route("/v1/payments/{id}/outbox", get(api::get_payment_outbox))
-        .route("/v1/accounts/{id}/balance", get(api::get_account_balance))
-        .route(
-            "/v1/merchants/{merchant_id}/balances",
-            get(api::get_merchant_balances),
-        )
-        .route(
-            "/v1/merchants/{merchant_id}/webhook",
-            put(api::upsert_merchant_webhook),
-        )
-        .with_state(state);
+    let app = build_router(state);
 
     let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
     let addr = format!("0.0.0.0:{}", port);
@@ -111,8 +93,4 @@ async fn main() {
     if let Err(e) = outbox_handle.await {
         tracing::error!("Outbox worker failed on shutdown: {e:?}");
     }
-}
-
-async fn health_check() -> Json<Value> {
-    Json(json!({ "status": "ok", "service": "PaymentGateway" }))
 }
