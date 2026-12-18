@@ -4,7 +4,8 @@ use std::{env, time::Duration};
 use tokio::sync::watch;
 
 use crate::{
-    domain::{Payment, PaymentStatus},
+    db,
+    domain::{AppError, PaymentStatus},
     providers::{BankStatusLookup, MockBankClient},
 };
 
@@ -138,26 +139,12 @@ pub async fn reconcile_once(
     pool: &PgPool,
     bank_client: &MockBankClient,
     config: &ReconciliationConfig,
-) -> Result<usize, sqlx::Error> {
+) -> Result<usize, AppError> {
     let stale_duration = ChronoDuration::from_std(config.stale_after)
         .unwrap_or_else(|_| ChronoDuration::seconds(10));
     let cutoff: DateTime<Utc> = Utc::now() - stale_duration;
 
-    // Uses partial index idx_payments_stuck_pending (created_at WHERE status = 'PENDING').
-    let stuck_payments: Vec<Payment> = sqlx::query_as(
-        r#"
-        SELECT id, merchant_id, amount, currency, status, external_bank_id, failure_reason, created_at, updated_at
-        FROM payments
-        WHERE status = 'PENDING'
-          AND created_at <= $1
-        ORDER BY created_at ASC
-        LIMIT $2
-        "#,
-    )
-    .bind(cutoff)
-    .bind(config.batch_size)
-    .fetch_all(pool)
-    .await?;
+    let stuck_payments = db::payments::fetch_stuck_pending(pool, cutoff, config.batch_size).await?;
 
     let mut settled = 0usize;
 
@@ -169,72 +156,22 @@ pub async fn reconcile_once(
             continue;
         };
 
-        if apply_settlement(pool, payment.id, decision).await? {
+        if let Some(updated) = db::payments::settle_pending_with_outbox(
+            pool,
+            payment.id,
+            decision.status,
+            decision.external_bank_id.as_deref(),
+            decision.failure_reason.as_deref(),
+            decision.event_type,
+        )
+        .await?
+        {
+            tracing::info!("Reconciled payment {} -> {:?}", updated.id, updated.status);
             settled += 1;
         }
     }
 
     Ok(settled)
-}
-
-async fn apply_settlement(
-    pool: &PgPool,
-    payment_id: uuid::Uuid,
-    decision: SettlementDecision,
-) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-
-    // Guard on status = 'PENDING' so concurrent workers/requests cannot settle the same payment twice.
-    let updated: Option<Payment> = sqlx::query_as(
-        r#"
-        UPDATE payments
-        SET status = $1,
-            external_bank_id = $2,
-            failure_reason = $3,
-            updated_at = NOW()
-        WHERE id = $4 AND status = 'PENDING'
-        RETURNING id, merchant_id, amount, currency, status, external_bank_id, failure_reason, created_at, updated_at
-        "#,
-    )
-    .bind(&decision.status)
-    .bind(&decision.external_bank_id)
-    .bind(&decision.failure_reason)
-    .bind(payment_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-
-    let Some(updated_payment) = updated else {
-        return Ok(false);
-    };
-
-    let payload = match serde_json::to_value(&updated_payment) {
-        Ok(val) => val,
-        Err(e) => {
-            tracing::error!("Failed to serialize reconciled payment {payment_id}: {e:?}");
-            return Ok(false);
-        }
-    };
-
-    sqlx::query(
-        r#"
-        INSERT INTO outbox_events (payment_id, event_type, payload)
-        VALUES ($1, $2, $3)
-        "#,
-    )
-    .bind(updated_payment.id)
-    .bind(decision.event_type)
-    .bind(payload)
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-    tracing::info!(
-        "Reconciled payment {} -> {:?}",
-        updated_payment.id,
-        updated_payment.status
-    );
-
-    Ok(true)
 }
 
 #[cfg(test)]

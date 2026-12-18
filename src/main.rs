@@ -1,4 +1,5 @@
 mod api;
+mod db;
 mod domain;
 mod providers;
 mod workers;

@@ -5,11 +5,11 @@ use axum::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::Row;
 use uuid::Uuid;
 
 use crate::{
     AppState,
+    db::{self, idempotency::ClaimResult},
     domain::{AppError, CreatePaymentRequest, Payment, PaymentStatus},
     providers::BankOutcome,
 };
@@ -54,50 +54,21 @@ pub async fn create_payment(
 
     let mut tx = state.pool.begin().await?;
 
-    // Claim the idempotency key atomically; if an existing entry has expired, reset and reclaim it.
-    let claimed = sqlx::query(
-        r#"
-        INSERT INTO idempotency_keys (idempotency_key, merchant_id, request_hash)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (merchant_id, idempotency_key) DO UPDATE
-        SET request_hash = EXCLUDED.request_hash,
-            response_status = NULL,
-            response_body = NULL,
-            created_at = NOW(),
-            expires_at = NOW() + INTERVAL '24 hours'
-        WHERE idempotency_keys.expires_at <= NOW()
-        "#,
+    if let ClaimResult::Existing(existing) = db::idempotency::claim_key(
+        &mut tx,
+        payload.merchant_id,
+        &idempotency_key,
+        &request_hash,
     )
-    .bind(&idempotency_key)
-    .bind(payload.merchant_id)
-    .bind(&request_hash)
-    .execute(&mut *tx)
-    .await?;
-
-    if claimed.rows_affected() == 0 {
-        let existing = sqlx::query(
-            r#"
-            SELECT request_hash, response_status, response_body
-            FROM idempotency_keys
-            WHERE merchant_id = $1 AND idempotency_key = $2
-            "#,
-        )
-        .bind(payload.merchant_id)
-        .bind(&idempotency_key)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let saved_hash: String = existing.get("request_hash");
-        if saved_hash != request_hash {
+    .await?
+    {
+        if existing.request_hash != request_hash {
             return Err(AppError::Unprocessable(
                 "Idempotency-Key already used with a different request payload".into(),
             ));
         }
 
-        let status_code: Option<i16> = existing.get("response_status");
-        let body: Option<Value> = existing.get("response_body");
-
-        return match (status_code, body) {
+        return match (existing.response_status, existing.response_body) {
             (Some(code), Some(json_body)) => {
                 let status = StatusCode::from_u16(code as u16).unwrap_or(StatusCode::OK);
                 if status == StatusCode::ACCEPTED
@@ -105,22 +76,17 @@ pub async fn create_payment(
                         .get("id")
                         .and_then(|v| v.as_str())
                         .and_then(|s| Uuid::parse_str(s).ok())
-                    && let Some(latest) = fetch_payment_by_id(&mut *tx, payment_id).await?
+                    && let Some(latest) = db::payments::fetch_by_id(&mut *tx, payment_id).await?
                     && latest.status != PaymentStatus::Pending
                 {
                     let updated_json = serde_json::to_value(&latest)?;
-                    sqlx::query(
-                        r#"
-                        UPDATE idempotency_keys
-                        SET response_status = $1, response_body = $2
-                        WHERE merchant_id = $3 AND idempotency_key = $4
-                        "#,
+                    db::idempotency::save_response(
+                        &mut *tx,
+                        payload.merchant_id,
+                        &idempotency_key,
+                        StatusCode::CREATED.as_u16() as i16,
+                        &updated_json,
                     )
-                    .bind(StatusCode::CREATED.as_u16() as i16)
-                    .bind(&updated_json)
-                    .bind(payload.merchant_id)
-                    .bind(&idempotency_key)
-                    .execute(&mut *tx)
                     .await?;
                     tx.commit().await?;
                     return Ok((StatusCode::CREATED, Json(updated_json)));
@@ -133,17 +99,12 @@ pub async fn create_payment(
         };
     }
 
-    let pending_payment: Payment = sqlx::query_as(
-        r#"
-        INSERT INTO payments (merchant_id, amount, currency, status)
-        VALUES ($1, $2, $3, 'PENDING')
-        RETURNING id, merchant_id, amount, currency, status, external_bank_id, failure_reason, created_at, updated_at
-        "#,
+    let pending_payment = db::payments::insert_pending(
+        &mut *tx,
+        payload.merchant_id,
+        payload.amount,
+        &payload.currency,
     )
-    .bind(payload.merchant_id)
-    .bind(payload.amount)
-    .bind(&payload.currency)
-    .fetch_one(&mut *tx)
     .await?;
 
     tx.commit().await?;
@@ -161,37 +122,30 @@ pub async fn create_payment(
     let mut tx = state.pool.begin().await?;
 
     let (http_status, final_payment): (StatusCode, Payment) = match outcome {
-        BankOutcome::Authorized { bank_tx_id } => {
-            let p: Payment = sqlx::query_as(
-                r#"
-                UPDATE payments
-                SET status = 'AUTHORIZED', external_bank_id = $1, updated_at = NOW()
-                WHERE id = $2
-                RETURNING id, merchant_id, amount, currency, status, external_bank_id, failure_reason, created_at, updated_at
-                "#,
+        BankOutcome::Authorized { bank_tx_id } => (
+            StatusCode::CREATED,
+            settle_or_fetch(
+                &mut tx,
+                pending_payment,
+                PaymentStatus::Authorized,
+                Some(&bank_tx_id),
+                None,
+                "payment.authorized",
             )
-            .bind(bank_tx_id)
-            .bind(pending_payment.id)
-            .fetch_one(&mut *tx)
-            .await?;
-            (StatusCode::CREATED, p)
-        }
-        BankOutcome::Declined { bank_tx_id, reason } => {
-            let p: Payment = sqlx::query_as(
-                r#"
-                UPDATE payments
-                SET status = 'FAILED', external_bank_id = $1, failure_reason = $2, updated_at = NOW()
-                WHERE id = $3
-                RETURNING id, merchant_id, amount, currency, status, external_bank_id, failure_reason, created_at, updated_at
-                "#,
+            .await?,
+        ),
+        BankOutcome::Declined { bank_tx_id, reason } => (
+            StatusCode::CREATED,
+            settle_or_fetch(
+                &mut tx,
+                pending_payment,
+                PaymentStatus::Failed,
+                Some(&bank_tx_id),
+                Some(&reason),
+                "payment.failed",
             )
-            .bind(bank_tx_id)
-            .bind(reason)
-            .bind(pending_payment.id)
-            .fetch_one(&mut *tx)
-            .await?;
-            (StatusCode::CREATED, p)
-        }
+            .await?,
+        ),
         BankOutcome::TimeoutOrUnavailable(err_msg) => {
             tracing::warn!(
                 "Bank timeout/error for payment {}: {}. Leaving in PENDING for reconciliation.",
@@ -201,20 +155,15 @@ pub async fn create_payment(
             (StatusCode::ACCEPTED, pending_payment)
         }
     };
-    let response_json = serde_json::to_value(&final_payment)?;
 
-    sqlx::query(
-        r#"
-        UPDATE idempotency_keys
-        SET response_status = $1, response_body = $2
-        WHERE merchant_id = $3 AND idempotency_key = $4
-        "#,
+    let response_json = serde_json::to_value(&final_payment)?;
+    db::idempotency::save_response(
+        &mut *tx,
+        payload.merchant_id,
+        &idempotency_key,
+        http_status.as_u16() as i16,
+        &response_json,
     )
-    .bind(http_status.as_u16() as i16)
-    .bind(&response_json)
-    .bind(payload.merchant_id)
-    .bind(&idempotency_key)
-    .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
@@ -222,34 +171,41 @@ pub async fn create_payment(
     Ok((http_status, Json(response_json)))
 }
 
+async fn settle_or_fetch(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    pending_payment: Payment,
+    status: PaymentStatus,
+    external_bank_id: Option<&str>,
+    failure_reason: Option<&str>,
+    event_type: &str,
+) -> Result<Payment, AppError> {
+    let payment_id = pending_payment.id;
+    match db::payments::settle_pending_in_tx(
+        tx,
+        payment_id,
+        status,
+        external_bank_id,
+        failure_reason,
+        event_type,
+    )
+    .await?
+    {
+        Some(p) => Ok(p),
+        None => Ok(db::payments::fetch_by_id(&mut **tx, payment_id)
+            .await?
+            .unwrap_or(pending_payment)),
+    }
+}
+
 pub async fn get_payment(
     State(state): State<AppState>,
     Path(payment_id): Path<Uuid>,
 ) -> Result<Json<Payment>, AppError> {
-    let payment = fetch_payment_by_id(&state.pool, payment_id)
+    let payment = db::payments::fetch_by_id(&state.pool, payment_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
 
     Ok(Json(payment))
-}
-
-async fn fetch_payment_by_id<'e, E>(
-    executor: E,
-    payment_id: Uuid,
-) -> Result<Option<Payment>, sqlx::Error>
-where
-    E: sqlx::PgExecutor<'e>,
-{
-    sqlx::query_as(
-        r#"
-        SELECT id, merchant_id, amount, currency, status, external_bank_id, failure_reason, created_at, updated_at
-        FROM payments
-        WHERE id = $1
-        "#,
-    )
-    .bind(payment_id)
-    .fetch_optional(executor)
-    .await
 }
 
 #[cfg(test)]

@@ -1,0 +1,133 @@
+use chrono::{DateTime, Utc};
+use sqlx::{PgExecutor, PgPool};
+use uuid::Uuid;
+
+use crate::{
+    db::outbox,
+    domain::{AppError, Payment, PaymentStatus},
+};
+
+pub async fn insert_pending<'e, E>(
+    executor: E,
+    merchant_id: Uuid,
+    amount: i64,
+    currency: &str,
+) -> Result<Payment, sqlx::Error>
+where
+    E: PgExecutor<'e>,
+{
+    sqlx::query_as(
+        r#"
+        INSERT INTO payments (merchant_id, amount, currency, status)
+        VALUES ($1, $2, $3, 'PENDING')
+        RETURNING id, merchant_id, amount, currency, status, external_bank_id, failure_reason, created_at, updated_at
+        "#,
+    )
+    .bind(merchant_id)
+    .bind(amount)
+    .bind(currency)
+    .fetch_one(executor)
+    .await
+}
+
+pub async fn fetch_by_id<'e, E>(
+    executor: E,
+    payment_id: Uuid,
+) -> Result<Option<Payment>, sqlx::Error>
+where
+    E: PgExecutor<'e>,
+{
+    sqlx::query_as(
+        r#"
+        SELECT id, merchant_id, amount, currency, status, external_bank_id, failure_reason, created_at, updated_at
+        FROM payments
+        WHERE id = $1
+        "#,
+    )
+    .bind(payment_id)
+    .fetch_optional(executor)
+    .await
+}
+
+pub async fn fetch_stuck_pending(
+    pool: &PgPool,
+    cutoff: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<Payment>, sqlx::Error> {
+    // Uses partial index idx_payments_stuck_pending (created_at WHERE status = 'PENDING').
+    sqlx::query_as(
+        r#"
+        SELECT id, merchant_id, amount, currency, status, external_bank_id, failure_reason, created_at, updated_at
+        FROM payments
+        WHERE status = 'PENDING'
+          AND created_at <= $1
+        ORDER BY created_at ASC
+        LIMIT $2
+        "#,
+    )
+    .bind(cutoff)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn settle_pending_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    payment_id: Uuid,
+    status: PaymentStatus,
+    external_bank_id: Option<&str>,
+    failure_reason: Option<&str>,
+    event_type: &str,
+) -> Result<Option<Payment>, AppError> {
+    // Guard on status = 'PENDING' so concurrent workers/requests cannot settle the same payment twice.
+    let updated: Option<Payment> = sqlx::query_as(
+        r#"
+        UPDATE payments
+        SET status = $1,
+            external_bank_id = $2,
+            failure_reason = $3,
+            updated_at = NOW()
+        WHERE id = $4 AND status = 'PENDING'
+        RETURNING id, merchant_id, amount, currency, status, external_bank_id, failure_reason, created_at, updated_at
+        "#,
+    )
+    .bind(&status)
+    .bind(external_bank_id)
+    .bind(failure_reason)
+    .bind(payment_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let Some(updated_payment) = updated else {
+        return Ok(None);
+    };
+
+    let payload = serde_json::to_value(&updated_payment)?;
+    outbox::insert_event(&mut **tx, updated_payment.id, event_type, &payload).await?;
+    Ok(Some(updated_payment))
+}
+
+pub async fn settle_pending_with_outbox(
+    pool: &PgPool,
+    payment_id: Uuid,
+    status: PaymentStatus,
+    external_bank_id: Option<&str>,
+    failure_reason: Option<&str>,
+    event_type: &str,
+) -> Result<Option<Payment>, AppError> {
+    let mut tx = pool.begin().await?;
+    let settled = settle_pending_in_tx(
+        &mut tx,
+        payment_id,
+        status,
+        external_bank_id,
+        failure_reason,
+        event_type,
+    )
+    .await?;
+
+    if settled.is_some() {
+        tx.commit().await?;
+    }
+    Ok(settled)
+}
