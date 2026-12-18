@@ -1,3 +1,6 @@
+mod circuit_breaker;
+
+pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use uuid::Uuid;
@@ -6,6 +9,7 @@ use uuid::Uuid;
 pub struct MockBankClient {
     client: reqwest::Client,
     base_url: String,
+    circuit_breaker: CircuitBreaker,
 }
 
 #[derive(Debug, Serialize)]
@@ -78,12 +82,20 @@ impl From<BankResponse> for BankOutcome {
 
 impl MockBankClient {
     pub fn new(base_url: String) -> Self {
+        Self::with_circuit_breaker(base_url, CircuitBreakerConfig::from_env())
+    }
+
+    pub fn with_circuit_breaker(base_url: String, cb_config: CircuitBreakerConfig) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
             .expect("Failed to build reqwest client");
 
-        Self { client, base_url }
+        Self {
+            client,
+            base_url,
+            circuit_breaker: CircuitBreaker::new(cb_config),
+        }
     }
 
     async fn decode_bank_response(resp: reqwest::Response) -> Result<BankOutcome, String> {
@@ -94,9 +106,13 @@ impl MockBankClient {
     }
 
     async fn post_json<T: Serialize>(&self, path: &str, body: &T) -> BankOutcome {
+        if let Err(reason) = self.circuit_breaker.allow_request() {
+            return BankOutcome::TimeoutOrUnavailable(reason);
+        }
+
         let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
 
-        match self.client.post(&url).json(body).send().await {
+        let outcome = match self.client.post(&url).json(body).send().await {
             Ok(resp) if resp.status().is_success() => {
                 match Self::decode_bank_response(resp).await {
                     Ok(outcome) => outcome,
@@ -116,7 +132,16 @@ impl MockBankClient {
                 }
             }
             Err(e) => BankOutcome::TimeoutOrUnavailable(format!("Bank request failed: {e}")),
+        };
+
+        // Only connectivity/5xx/timeouts trip the circuit breaker; customer declines mean bank is healthy.
+        if matches!(outcome, BankOutcome::TimeoutOrUnavailable(_)) {
+            self.circuit_breaker.record_failure();
+        } else {
+            self.circuit_breaker.record_success();
         }
+
+        outcome
     }
 
     pub async fn authorize(&self, payment_id: Uuid, amount: i64, currency: &str) -> BankOutcome {
@@ -139,13 +164,17 @@ impl MockBankClient {
     }
 
     pub async fn get_status(&self, payment_id: Uuid) -> BankStatusLookup {
+        if let Err(reason) = self.circuit_breaker.allow_request() {
+            return BankStatusLookup::TransientError(reason);
+        }
+
         let url = format!(
             "{}/status/{}",
             self.base_url.trim_end_matches('/'),
             payment_id
         );
 
-        match self.client.get(&url).send().await {
+        let lookup = match self.client.get(&url).send().await {
             Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
                 BankStatusLookup::NotFound
             }
@@ -170,7 +199,15 @@ impl MockBankClient {
                 BankStatusLookup::TransientError(format!("Bank returned HTTP {}", resp.status()))
             }
             Err(e) => BankStatusLookup::TransientError(format!("Bank status request failed: {e}")),
+        };
+
+        if matches!(lookup, BankStatusLookup::TransientError(_)) {
+            self.circuit_breaker.record_failure();
+        } else {
+            self.circuit_breaker.record_success();
         }
+
+        lookup
     }
 }
 
@@ -320,6 +357,82 @@ mod tests {
             client.get_status(missing_id).await,
             BankStatusLookup::NotFound
         );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_opens_on_5xx_and_recovers_after_cooldown() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use serde_json::json;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+
+        let app = Router::new().route(
+            "/authorize",
+            post(move || {
+                let count = Arc::clone(&hits_clone);
+                async move {
+                    let n = count.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        Err(StatusCode::INTERNAL_SERVER_ERROR)
+                    } else {
+                        Ok(Json(json!({
+                            "bank_tx_id": "bnk_recovered",
+                            "status": "AUTHORIZED",
+                            "failure_reason": null
+                        })))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = MockBankClient::with_circuit_breaker(
+            format!("http://{addr}"),
+            CircuitBreakerConfig {
+                failure_threshold: 2,
+                open_duration: Duration::from_millis(30),
+            },
+        );
+
+        let id = Uuid::new_v4();
+        assert!(matches!(
+            client.authorize(id, 100, "USD").await,
+            BankOutcome::TimeoutOrUnavailable(_)
+        ));
+        assert!(matches!(
+            client.authorize(id, 100, "USD").await,
+            BankOutcome::TimeoutOrUnavailable(_)
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Circuit is now OPEN; third call fast-fails without hitting the bank HTTP endpoint.
+        let fast_fail = client.authorize(id, 100, "USD").await;
+        assert_eq!(
+            fast_fail,
+            BankOutcome::TimeoutOrUnavailable("Bank circuit breaker is open".into())
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert_eq!(
+            client.authorize(id, 100, "USD").await,
+            BankOutcome::Authorized {
+                bank_tx_id: "bnk_recovered".into()
+            }
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
 
         handle.abort();
     }
