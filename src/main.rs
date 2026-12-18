@@ -5,7 +5,7 @@ mod providers;
 mod workers;
 use axum::{
     Json, Router,
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use providers::MockBankClient;
 use serde_json::{Value, json};
@@ -70,10 +70,15 @@ async fn main() {
         .route("/v1/payments/{id}/capture", post(api::capture_payment))
         .route("/v1/payments/{id}/refund", post(api::refund_payment))
         .route("/v1/payments/{id}/ledger", get(api::get_payment_ledger))
+        .route("/v1/payments/{id}/outbox", get(api::get_payment_outbox))
         .route("/v1/accounts/{id}/balance", get(api::get_account_balance))
         .route(
             "/v1/merchants/{merchant_id}/balances",
             get(api::get_merchant_balances),
+        )
+        .route(
+            "/v1/merchants/{merchant_id}/webhook",
+            put(api::upsert_merchant_webhook),
         )
         .with_state(state);
 

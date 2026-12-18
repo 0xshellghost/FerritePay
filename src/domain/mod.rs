@@ -30,6 +30,16 @@ pub enum EntryDirection {
     Credit,
 }
 
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy, sqlx::Type)]
+#[sqlx(type_name = "outbox_status", rename_all = "SCREAMING_SNAKE_CASE")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum OutboxStatus {
+    Pending,
+    Processing,
+    Delivered,
+    DeadLetter,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreatePaymentRequest {
     pub merchant_id: Uuid,
@@ -69,6 +79,35 @@ pub struct AccountBalance {
     pub total_credits: i64,
     pub total_debits: i64,
     pub balance: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UpsertWebhookRequest {
+    pub webhook_url: String,
+    pub secret: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct MerchantWebhookInfo {
+    pub merchant_id: Uuid,
+    pub webhook_url: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct OutboxEvent {
+    pub id: Uuid,
+    pub payment_id: Uuid,
+    pub event_type: String,
+    pub payload: serde_json::Value,
+    pub status: OutboxStatus,
+    pub retry_count: i32,
+    pub next_retry_at: DateTime<Utc>,
+    pub processing_started_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub delivered_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Error, Debug)]

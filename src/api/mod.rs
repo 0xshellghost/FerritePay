@@ -10,7 +10,10 @@ use uuid::Uuid;
 use crate::{
     AppState,
     db::{self, idempotency::ClaimResult},
-    domain::{AccountBalance, AppError, CreatePaymentRequest, LedgerEntry, Payment, PaymentStatus},
+    domain::{
+        AccountBalance, AppError, CreatePaymentRequest, LedgerEntry, MerchantWebhookInfo,
+        OutboxEvent, Payment, PaymentStatus, UpsertWebhookRequest,
+    },
     providers::BankOutcome,
 };
 
@@ -335,6 +338,58 @@ pub async fn get_merchant_balances(
     Ok(Json(balances))
 }
 
+fn validate_webhook_request(req: UpsertWebhookRequest) -> Result<UpsertWebhookRequest, AppError> {
+    let url = req.webhook_url.trim().to_string();
+    let secret = req.secret.trim().to_string();
+
+    if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() <= 8 {
+        return Err(AppError::Validation(
+            "webhook_url must be a valid http:// or https:// URL".into(),
+        ));
+    }
+    if secret.is_empty() {
+        return Err(AppError::Validation("secret must not be empty".into()));
+    }
+
+    Ok(UpsertWebhookRequest {
+        webhook_url: url,
+        secret,
+    })
+}
+
+pub async fn upsert_merchant_webhook(
+    State(state): State<AppState>,
+    Path(merchant_id): Path<Uuid>,
+    Json(payload): Json<UpsertWebhookRequest>,
+) -> Result<Json<MerchantWebhookInfo>, AppError> {
+    let req = validate_webhook_request(payload)?;
+    let info = db::outbox::upsert_merchant_webhook(
+        &state.pool,
+        merchant_id,
+        &req.webhook_url,
+        &req.secret,
+    )
+    .await?;
+    Ok(Json(info))
+}
+
+pub async fn get_payment_outbox(
+    State(state): State<AppState>,
+    Path(payment_id): Path<Uuid>,
+) -> Result<Json<Vec<OutboxEvent>>, AppError> {
+    if db::payments::fetch_by_id(&state.pool, payment_id)
+        .await?
+        .is_none()
+    {
+        return Err(AppError::NotFound(format!(
+            "Payment {payment_id} not found"
+        )));
+    }
+
+    let events = db::outbox::fetch_events_by_payment(&state.pool, payment_id).await?;
+    Ok(Json(events))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +433,31 @@ mod tests {
     fn app_error_maps_not_found_status() {
         let resp = AppError::NotFound("Payment missing".into()).into_response();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn validates_webhook_registration_payload() {
+        let ok = validate_webhook_request(UpsertWebhookRequest {
+            webhook_url: " http://localhost:4000/webhooks/receive ".into(),
+            secret: " whsec_test ".into(),
+        })
+        .unwrap();
+        assert_eq!(ok.webhook_url, "http://localhost:4000/webhooks/receive");
+        assert_eq!(ok.secret, "whsec_test");
+
+        assert!(matches!(
+            validate_webhook_request(UpsertWebhookRequest {
+                webhook_url: "ftp://example.com".into(),
+                secret: "whsec_test".into(),
+            }),
+            Err(AppError::Validation(_))
+        ));
+        assert!(matches!(
+            validate_webhook_request(UpsertWebhookRequest {
+                webhook_url: "https://example.com/hook".into(),
+                secret: "   ".into(),
+            }),
+            Err(AppError::Validation(_))
+        ));
     }
 }
