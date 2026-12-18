@@ -81,35 +81,113 @@ Terminal 2 (Payment Gateway on `:3000`):
 cargo run --bin paymentgateway
 ```
 
-## Local Demo & Chaos Walkthrough
+Verify Postgres and Redis connectivity:
+
+```bash
+curl -s http://localhost:3000/ready
+# {"postgres":"ok","redis":"ok","status":"ready"}
+```
+
+## Usage Walkthrough (`Authorize → Capture → Ledger → Refund`)
+
+> **Note:** Amounts are in **minor units** (cents/paise), e.g., `10000` = `$100.00`.
 
 ```bash
 MERCHANT_ID="11111111-1111-1111-1111-111111111111"
+```
 
-# 1. Register merchant webhook (logs signed deliveries in mock_bank terminal)
+### 1. Register a Merchant Webhook *(Optional)*
+
+```bash
 curl -s -X PUT "http://localhost:3000/v1/merchants/$MERCHANT_ID/webhook" \
   -H "Content-Type: application/json" \
-  -d '{"webhook_url":"http://localhost:4000/webhooks/receive","secret":"whsec_demo"}'
-
-# 2. Authorize -> Capture -> Inspect Double-Entry Ledger -> Refund
-PAY=$(curl -s -X POST http://localhost:3000/v1/payments \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: demo-1" \
-  -d "{\"merchant_id\":\"$MERCHANT_ID\",\"amount\":10000,\"currency\":\"USD\"}")
-PAY_ID=$(echo "$PAY" | jq -r '.id')
-
-curl -s -X POST "http://localhost:3000/v1/payments/$PAY_ID/capture" | jq
-curl -s "http://localhost:3000/v1/payments/$PAY_ID/ledger" | jq
-curl -s "http://localhost:3000/v1/merchants/$MERCHANT_ID/balances" | jq
-curl -s -X POST "http://localhost:3000/v1/payments/$PAY_ID/refund" | jq
-
-# 3. Chaos triggers on mock_bank:
-#    amount=66600 -> bank decline (FAILED + failure_reason)
-#    amount=99900 -> 6s bank sleep (gateway times out at 5s -> 202 PENDING,
-#                    then Reconciliation Worker settles it to AUTHORIZED within ~15s)
-#    http://localhost:4000/webhooks/fail -> returns HTTP 500 so you can watch
-#                    exponential backoff retries and DEAD_LETTER via /v1/payments/$PAY_ID/outbox
+  -d '{
+    "webhook_url": "http://localhost:4000/webhooks/receive",
+    "secret": "whsec_demo"
+  }' | jq
 ```
+
+### 2. Authorize a Payment
+
+`POST /v1/payments` requires an `Idempotency-Key` header:
+
+```bash
+PAY_JSON=$(curl -s -X POST http://localhost:3000/v1/payments \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: order-1001" \
+  -d "{
+    \"merchant_id\": \"$MERCHANT_ID\",
+    \"amount\": 10000,
+    \"currency\": \"USD\"
+  }")
+echo "$PAY_JSON" | jq
+PAY_ID=$(echo "$PAY_JSON" | jq -r '.id')
+```
+
+* Returns **`201 Created`** (`"status": "AUTHORIZED"`).
+* Replaying the same request with `Idempotency-Key: order-1001` returns the cached `201` without charging twice.
+* Reusing `Idempotency-Key: order-1001` with a different payload returns **`422 Unprocessable Entity`**.
+
+### 3. Capture & Inspect Ledger / Balances / Outbox
+
+```bash
+# Capture authorized funds (posts 10000 DEBIT = 9800 merchant CREDIT + 200 platform fee CREDIT)
+curl -s -X POST "http://localhost:3000/v1/payments/$PAY_ID/capture" | jq
+
+# Inspect double-entry ledger rows (note account_id for platform_fees_USD)
+curl -s "http://localhost:3000/v1/payments/$PAY_ID/ledger" | jq
+
+# Inspect merchant balance (9800) and any specific ledger account balance
+curl -s "http://localhost:3000/v1/merchants/$MERCHANT_ID/balances" | jq
+curl -s "http://localhost:3000/v1/accounts/<ACCOUNT_ID>/balance" | jq
+
+# Inspect outbox webhook delivery status (DELIVERED + timestamp)
+curl -s "http://localhost:3000/v1/payments/$PAY_ID/outbox" | jq
+```
+
+*(In Terminal 1, `mock_bank` logs each received webhook along with `X-Webhook-Signature: sha256=...`.)*
+
+### 4. Refund a Captured Payment
+
+Reverses the capture entries under a new `transaction_id`, returning net account balances to `0`:
+
+```bash
+curl -s -X POST "http://localhost:3000/v1/payments/$PAY_ID/refund" | jq
+curl -s "http://localhost:3000/v1/merchants/$MERCHANT_ID/balances" | jq
+```
+
+## Testing Chaos & Failure Scenarios
+
+* **Simulated Bank Decline (`amount: 66600`):**
+
+  ```bash
+  curl -s -X POST http://localhost:3000/v1/payments \
+    -H "Content-Type: application/json" \
+    -H "Idempotency-Key: decline-test" \
+    -d "{\"merchant_id\":\"$MERCHANT_ID\",\"amount\":66600,\"currency\":\"USD\"}" | jq
+  # Returns "status": "FAILED" and "failure_reason": "Insufficient funds"
+  ```
+
+* **Simulated Timeout + Automatic Reconciliation (`amount: 99900`):**
+
+  ```bash
+  TIMEOUT_ID=$(curl -s -X POST http://localhost:3000/v1/payments \
+    -H "Content-Type: application/json" \
+    -H "Idempotency-Key: timeout-test" \
+    -d "{\"merchant_id\":\"$MERCHANT_ID\",\"amount\":99900,\"currency\":\"USD\"}" | jq -r '.id')
+  # Gateway times out at 5s -> 202 Accepted (PENDING); wait ~15s then poll:
+  curl -s "http://localhost:3000/v1/payments/$TIMEOUT_ID" | jq
+  # Reconciliation Worker settles it to AUTHORIZED
+  ```
+
+* **Simulated Webhook Retries & Dead-Letter:**
+  Register `"webhook_url": "http://localhost:4000/webhooks/fail"` on `PUT /v1/merchants/$MERCHANT_ID/webhook`, trigger a payment, and inspect `retry_count`, `next_retry_at`, `last_error`, and eventual `DEAD_LETTER` via `GET /v1/payments/$PAY_ID/outbox`.
+
+## Optional Auth & Rate Limiting
+
+* **API Key Auth:** Set `API_KEYS` in `.env` (e.g., `API_KEYS=sk_m1:11111111-1111-1111-1111-111111111111,sk_admin`), restart `paymentgateway`, and pass `-H "Authorization: Bearer sk_m1"` or `-H "X-Api-Key: sk_m1"` on `/v1/*` requests (`401` on invalid/missing key, `403` on cross-merchant access). Leave `API_KEYS` empty for open local dev mode.
+* **Rate Limiting:** Controlled via `RATE_LIMIT_MAX_REQUESTS` (default `60`) and `RATE_LIMIT_WINDOW_SECS` (default `60`); responses include `X-RateLimit-Limit` / `X-RateLimit-Remaining`, and exceeded requests return `429` with `Retry-After`.
+
 
 ## Running Tests & CI
 
