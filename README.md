@@ -22,7 +22,7 @@ flowchart LR
   - Claims `(merchant_id, Idempotency-Key)` with SHA-256 request payload validation (`422` on mismatch, `409` while in flight, `24h` expiration reclaim) and commits a `PENDING` payment **before** calling the bank so DB locks are never held over network I/O.
   - Refreshes cached `202 Accepted` replays automatically once the reconciliation worker settles the payment.
 - **Double-Entry Bookkeeping (`src/db/ledger.rs`)**:
-  - `POST /v1/payments/{id}/capture` writes balanced `DEBIT`/`CREDIT` postings (`clearing_bank_<CUR>`, `merchant_<id>_<CUR>`, `platform_fees_<CUR>`) atomically alongside the `CAPTURED` status update and `payment.captured` outbox event.
+  - `POST /v1/payments/{id}/capture` writes balanced `DEBIT`/`CREDIT` postings (`clearing_bank_<CUR>`, `merchant_<id>_<CUR>`, `platform_fees_<CUR>` with a configurable **2% default platform fee** via `PLATFORM_FEE_BPS=200`) atomically alongside the `CAPTURED` status update and `payment.captured` outbox event.
   - `POST /v1/payments/{id}/refund` posts reversing ledger entries under a new `transaction_id`, returning net account balances to zero.
 - **Acquirer Circuit Breaker (`src/providers/circuit_breaker.rs`)**:
   - `Closed` → `Open` → `HalfOpen` state machine around `MockBankClient`; trips only on network/timeout/`5xx` failures (customer declines keep the circuit healthy).
@@ -107,9 +107,11 @@ curl -s -X POST "http://localhost:3000/v1/payments/$PAY_ID/refund" | jq
 #    amount=66600 -> bank decline (FAILED + failure_reason)
 #    amount=99900 -> 6s bank sleep (gateway times out at 5s -> 202 PENDING,
 #                    then Reconciliation Worker settles it to AUTHORIZED within ~15s)
+#    http://localhost:4000/webhooks/fail -> returns HTTP 500 so you can watch
+#                    exponential backoff retries and DEAD_LETTER via /v1/payments/$PAY_ID/outbox
 ```
 
-## Running Tests
+## Running Tests & CI
 
 ```bash
 # Unit & in-process router middleware tests (no external services required)
@@ -118,3 +120,5 @@ cargo test --all-targets
 # Live PostgreSQL end-to-end tests (requires docker compose up -d)
 cargo test --test gateway_tests -- --ignored --test-threads=1
 ```
+
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) automatically spins up `postgres:16-alpine` and `redis:7-alpine` on pushes/PRs to `main` and runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`, and the live PostgreSQL integration tests.
