@@ -1,6 +1,7 @@
 mod api;
 mod domain;
 mod providers;
+mod workers;
 use axum::{
     Json, Router,
     routing::{get, post},
@@ -9,6 +10,7 @@ use providers::MockBankClient;
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::env;
+use tokio::sync::watch;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -38,10 +40,17 @@ async fn main() {
         .await
         .expect("Failed to run database migrations");
 
-    let state = AppState {
-        pool,
-        bank_client: providers::MockBankClient::new(mock_bank_url),
-    };
+    let bank_client = MockBankClient::new(mock_bank_url);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let reconciliation_handle = tokio::spawn(workers::reconciliation::run(
+        pool.clone(),
+        bank_client.clone(),
+        workers::reconciliation::ReconciliationConfig::from_env(),
+        shutdown_rx,
+    ));
+
+    let state = AppState { pool, bank_client };
 
     let app = Router::new()
         .route("/health", get(health_check))
@@ -64,6 +73,11 @@ async fn main() {
         })
         .await
         .unwrap();
+
+    let _ = shutdown_tx.send(true);
+    if let Err(e) = reconciliation_handle.await {
+        tracing::error!("Reconciliation worker failed on shutdown: {e:?}");
+    }
 }
 
 async fn health_check() -> Json<Value> {
