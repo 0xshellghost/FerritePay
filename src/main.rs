@@ -54,6 +54,12 @@ async fn main() {
         pool.clone(),
         bank_client.clone(),
         workers::reconciliation::ReconciliationConfig::from_env(),
+        shutdown_rx.clone(),
+    ));
+
+    let outbox_handle = tokio::spawn(workers::outbox::run(
+        pool.clone(),
+        workers::outbox::OutboxConfig::from_env(),
         shutdown_rx,
     ));
 
@@ -101,6 +107,9 @@ async fn main() {
     let _ = shutdown_tx.send(true);
     if let Err(e) = reconciliation_handle.await {
         tracing::error!("Reconciliation worker failed on shutdown: {e:?}");
+    }
+    if let Err(e) = outbox_handle.await {
+        tracing::error!("Outbox worker failed on shutdown: {e:?}");
     }
 }
 

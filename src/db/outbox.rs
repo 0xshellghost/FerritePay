@@ -1,8 +1,15 @@
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
 use crate::domain::{MerchantWebhookInfo, OutboxEvent};
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct MerchantWebhookConfig {
+    pub webhook_url: String,
+    pub secret: String,
+}
 
 pub async fn insert_event<'e, E>(
     executor: E,
@@ -68,4 +75,143 @@ pub async fn fetch_events_by_payment(
     .bind(payment_id)
     .fetch_all(pool)
     .await
+}
+
+pub async fn requeue_stale_processing(
+    pool: &PgPool,
+    stale_before: DateTime<Utc>,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        r#"
+        UPDATE outbox_events
+        SET status = 'PENDING',
+            processing_started_at = NULL,
+            last_error = COALESCE(last_error, 'Worker interrupted while processing')
+        WHERE status = 'PROCESSING'
+          AND processing_started_at <= $1
+        "#,
+    )
+    .bind(stale_before)
+    .execute(pool)
+    .await?;
+
+    Ok(result.rows_affected())
+}
+
+pub async fn claim_pending_batch(
+    pool: &PgPool,
+    limit: i64,
+) -> Result<Vec<OutboxEvent>, sqlx::Error> {
+    // FOR UPDATE SKIP LOCKED allows multiple gateway instances to process outbox rows safely.
+    sqlx::query_as(
+        r#"
+        WITH next_batch AS (
+            SELECT id
+            FROM outbox_events
+            WHERE status = 'PENDING'
+              AND next_retry_at <= NOW()
+            ORDER BY next_retry_at ASC, created_at ASC
+            LIMIT $1
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE outbox_events o
+        SET status = 'PROCESSING',
+            processing_started_at = NOW()
+        FROM next_batch
+        WHERE o.id = next_batch.id
+        RETURNING o.id, o.payment_id, o.event_type, o.payload, o.status, o.retry_count,
+                  o.next_retry_at, o.processing_started_at, o.last_error, o.delivered_at, o.created_at
+        "#,
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn fetch_webhook_for_payment(
+    pool: &PgPool,
+    payment_id: Uuid,
+) -> Result<Option<MerchantWebhookConfig>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        SELECT mw.webhook_url, mw.secret
+        FROM payments p
+        JOIN merchant_webhooks mw ON mw.merchant_id = p.merchant_id
+        WHERE p.id = $1
+        "#,
+    )
+    .bind(payment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn mark_delivered(pool: &PgPool, event_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE outbox_events
+        SET status = 'DELIVERED',
+            delivered_at = NOW(),
+            processing_started_at = NULL,
+            last_error = NULL
+        WHERE id = $1 AND status = 'PROCESSING'
+        "#,
+    )
+    .bind(event_id)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+pub async fn mark_retry(
+    pool: &PgPool,
+    event_id: Uuid,
+    retry_count: i32,
+    next_retry_at: DateTime<Utc>,
+    last_error: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE outbox_events
+        SET status = 'PENDING',
+            retry_count = $1,
+            next_retry_at = $2,
+            processing_started_at = NULL,
+            last_error = $3
+        WHERE id = $4 AND status = 'PROCESSING'
+        "#,
+    )
+    .bind(retry_count)
+    .bind(next_retry_at)
+    .bind(last_error)
+    .bind(event_id)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+pub async fn mark_dead_letter(
+    pool: &PgPool,
+    event_id: Uuid,
+    retry_count: i32,
+    last_error: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE outbox_events
+        SET status = 'DEAD_LETTER',
+            retry_count = $1,
+            processing_started_at = NULL,
+            last_error = $2
+        WHERE id = $3 AND status = 'PROCESSING'
+        "#,
+    )
+    .bind(retry_count)
+    .bind(last_error)
+    .bind(event_id)
+    .execute(pool)
+    .await?;
+
+    Ok(())
 }

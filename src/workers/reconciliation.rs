@@ -1,8 +1,9 @@
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sqlx::PgPool;
-use std::{env, time::Duration};
+use std::time::Duration;
 use tokio::sync::watch;
 
+use super::read_env_u64;
 use crate::{
     db,
     domain::{AppError, PaymentStatus},
@@ -42,10 +43,6 @@ impl ReconciliationConfig {
         }
         cfg
     }
-}
-
-fn read_env_u64(key: &str) -> Option<u64> {
-    env::var(key).ok()?.trim().parse::<u64>().ok()
 }
 
 #[derive(Debug, PartialEq, Eq)]
