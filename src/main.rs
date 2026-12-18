@@ -46,6 +46,7 @@ async fn main() {
     let app = Router::new()
         .route("/health", get(health_check))
         .route("/v1/payments", post(api::create_payment))
+        .route("/v1/payments/{id}", get(api::get_payment))
         .with_state(state);
 
     let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());

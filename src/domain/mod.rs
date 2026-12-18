@@ -37,6 +37,7 @@ pub struct Payment {
     pub currency: String,
     pub status: PaymentStatus,
     pub external_bank_id: Option<String>,
+    pub failure_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -47,6 +48,8 @@ pub enum AppError {
     MissingHeader(String),
     #[error("Validation error: {0}")]
     Validation(String),
+    #[error("Not found: {0}")]
+    NotFound(String),
     #[error("Idempotency conflict: {0}")]
     Conflict(String),
     #[error("Unprocessable entity: {0}")]
@@ -55,6 +58,8 @@ pub enum AppError {
     Database(#[from] sqlx::Error),
     #[error("Redis error: {0}")]
     Redis(#[from] redis::RedisError),
+    #[error("Serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
 }
 
 impl IntoResponse for AppError {
@@ -63,6 +68,7 @@ impl IntoResponse for AppError {
             AppError::MissingHeader(_) | AppError::Validation(_) => {
                 (StatusCode::BAD_REQUEST, self.to_string())
             }
+            AppError::NotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
             AppError::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),
             AppError::Unprocessable(_) => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
             AppError::Database(e) => {
@@ -74,6 +80,13 @@ impl IntoResponse for AppError {
             }
             AppError::Redis(e) => {
                 tracing::error!("Redis error: {:?}", e);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error".into(),
+                )
+            }
+            AppError::Serialization(e) => {
+                tracing::error!("Serialization error: {:?}", e);
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Internal server error".into(),

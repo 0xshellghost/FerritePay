@@ -71,40 +71,35 @@ async fn authorize(
     );
 
     // 2. Deterministic chaos triggers for testing your gateway
-    let response = match req.amount {
+    let (status, failure_reason, delay) = match req.amount {
         // Trigger a decline
-        66600 => BankResponse {
-            payment_id: req.payment_id,
-            bank_tx_id: format!("bnk_{}", Uuid::new_v4().simple()),
-            status: BankStatus::Declined,
-            failure_reason: Some("Insufficient funds".into()),
-        },
+        66600 => (
+            BankStatus::Declined,
+            Some("Insufficient funds".into()),
+            None,
+        ),
         // Trigger a timeout (sleeps 6s, longer than gateway's 5s timeout),
-        // but STILL approves it internally so your reconciliation worker can recover it later!
-        99900 => {
-            let resp = BankResponse {
-                payment_id: req.payment_id,
-                bank_tx_id: format!("bnk_{}", Uuid::new_v4().simple()),
-                status: BankStatus::Authorized,
-                failure_reason: None,
-            };
-            store.write().unwrap().insert(req.payment_id, resp.clone());
-            tokio::time::sleep(Duration::from_secs(6)).await;
-            resp
-        }
+        // while storing Authorized immediately so reconciliation can recover it later.
+        99900 => (BankStatus::Authorized, None, Some(Duration::from_secs(6))),
         // Default: fast approval
-        _ => BankResponse {
-            payment_id: req.payment_id,
-            bank_tx_id: format!("bnk_{}", Uuid::new_v4().simple()),
-            status: BankStatus::Authorized,
-            failure_reason: None,
-        },
+        _ => (BankStatus::Authorized, None, None),
+    };
+
+    let response = BankResponse {
+        payment_id: req.payment_id,
+        bank_tx_id: format!("bnk_{}", Uuid::new_v4().simple()),
+        status,
+        failure_reason,
     };
 
     store
         .write()
         .unwrap()
         .insert(req.payment_id, response.clone());
+
+    if let Some(duration) = delay {
+        tokio::time::sleep(duration).await;
+    }
 
     (StatusCode::OK, Json(response))
 }
