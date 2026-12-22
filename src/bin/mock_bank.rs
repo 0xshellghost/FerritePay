@@ -18,6 +18,7 @@ enum BankStatus {
     Authorized,
     Captured,
     Refunded,
+    Voided,
     Declined,
 }
 
@@ -31,6 +32,8 @@ struct AuthorizeRequest {
 #[derive(Debug, Deserialize)]
 struct PaymentActionRequest {
     payment_id: Uuid,
+    #[serde(default)]
+    amount: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,9 +42,19 @@ struct BankResponse {
     bank_tx_id: String,
     status: BankStatus,
     failure_reason: Option<String>,
+    captured_amount: i64,
+    refunded_amount: i64,
 }
 
-type BankStore = Arc<RwLock<HashMap<Uuid, BankResponse>>>;
+#[derive(Debug, Clone)]
+struct BankRecord {
+    response: BankResponse,
+    authorized_amount: i64,
+    captured_amount: i64,
+    refunded_amount: i64,
+}
+
+type BankStore = Arc<RwLock<HashMap<Uuid, BankRecord>>>;
 
 #[tokio::main]
 async fn main() {
@@ -53,6 +66,7 @@ async fn main() {
         .route("/authorize", post(authorize))
         .route("/capture", post(capture))
         .route("/refund", post(refund))
+        .route("/void", post(void_payment))
         .route("/status/{payment_id}", get(get_status))
         .route("/webhooks/receive", post(receive_webhook))
         .route("/webhooks/fail", post(fail_webhook))
@@ -69,9 +83,8 @@ async fn authorize(
     State(store): State<BankStore>,
     Json(req): Json<AuthorizeRequest>,
 ) -> (StatusCode, Json<BankResponse>) {
-    // 1. Bank-side idempotency: if we already processed this payment_id, return it
     if let Some(existing) = store.read().unwrap().get(&req.payment_id).cloned() {
-        return (StatusCode::OK, Json(existing));
+        return (StatusCode::OK, Json(existing.response));
     }
 
     tracing::info!(
@@ -81,18 +94,13 @@ async fn authorize(
         req.currency
     );
 
-    // 2. Deterministic chaos triggers for testing your gateway
     let (status, failure_reason, delay) = match req.amount {
-        // Trigger a decline
         66600 => (
             BankStatus::Declined,
             Some("Insufficient funds".into()),
             None,
         ),
-        // Trigger a timeout (sleeps 6s, longer than gateway's 5s timeout),
-        // while storing Authorized immediately so reconciliation can recover it later.
         99900 => (BankStatus::Authorized, None, Some(Duration::from_secs(6))),
-        // Default: fast approval
         _ => (BankStatus::Authorized, None, None),
     };
 
@@ -101,12 +109,19 @@ async fn authorize(
         bank_tx_id: format!("bnk_{}", Uuid::new_v4().simple()),
         status,
         failure_reason,
+        captured_amount: 0,
+        refunded_amount: 0,
     };
 
-    store
-        .write()
-        .unwrap()
-        .insert(req.payment_id, response.clone());
+    store.write().unwrap().insert(
+        req.payment_id,
+        BankRecord {
+            response: response.clone(),
+            authorized_amount: req.amount,
+            captured_amount: 0,
+            refunded_amount: 0,
+        },
+    );
 
     if let Some(duration) = delay {
         tokio::time::sleep(duration).await;
@@ -119,49 +134,103 @@ async fn capture(
     State(store): State<BankStore>,
     Json(req): Json<PaymentActionRequest>,
 ) -> Result<Json<BankResponse>, StatusCode> {
-    transition_payment(
-        &store,
+    let mut guard = store.write().unwrap();
+    let rec = guard
+        .get_mut(&req.payment_id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let remaining = rec.authorized_amount - rec.captured_amount;
+    if remaining == 0 && rec.response.status == BankStatus::Captured && req.amount.is_none() {
+        return Ok(Json(rec.response.clone()));
+    }
+
+    if !matches!(
+        rec.response.status,
+        BankStatus::Authorized | BankStatus::Captured
+    ) || remaining <= 0
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    let cap_amount = req.amount.unwrap_or(remaining);
+    if cap_amount <= 0 || cap_amount > remaining {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    rec.captured_amount += cap_amount;
+    rec.response.captured_amount = rec.captured_amount;
+    rec.response.status = BankStatus::Captured;
+    tracing::info!(
+        "Mock Bank captured payment_id={} amount={} (total_captured={}/{})",
         req.payment_id,
-        BankStatus::Authorized,
-        BankStatus::Captured,
-    )
+        cap_amount,
+        rec.captured_amount,
+        rec.authorized_amount
+    );
+    Ok(Json(rec.response.clone()))
 }
 
 async fn refund(
     State(store): State<BankStore>,
     Json(req): Json<PaymentActionRequest>,
 ) -> Result<Json<BankResponse>, StatusCode> {
-    transition_payment(
-        &store,
-        req.payment_id,
-        BankStatus::Captured,
-        BankStatus::Refunded,
-    )
-}
-
-fn transition_payment(
-    store: &BankStore,
-    payment_id: Uuid,
-    expected_from: BankStatus,
-    target_status: BankStatus,
-) -> Result<Json<BankResponse>, StatusCode> {
     let mut guard = store.write().unwrap();
-    let entry = guard.get_mut(&payment_id).ok_or(StatusCode::NOT_FOUND)?;
+    let rec = guard
+        .get_mut(&req.payment_id)
+        .ok_or(StatusCode::NOT_FOUND)?;
 
-    if entry.status == target_status {
-        return Ok(Json(entry.clone()));
+    let remaining = rec.captured_amount - rec.refunded_amount;
+    if remaining == 0 && rec.response.status == BankStatus::Refunded && req.amount.is_none() {
+        return Ok(Json(rec.response.clone()));
     }
-    if entry.status != expected_from {
+
+    if !matches!(
+        rec.response.status,
+        BankStatus::Captured | BankStatus::Refunded
+    ) || remaining <= 0
+    {
         return Err(StatusCode::CONFLICT);
     }
 
-    entry.status = target_status;
+    let ref_amount = req.amount.unwrap_or(remaining);
+    if ref_amount <= 0 || ref_amount > remaining {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    rec.refunded_amount += ref_amount;
+    rec.response.refunded_amount = rec.refunded_amount;
+    if rec.refunded_amount == rec.captured_amount {
+        rec.response.status = BankStatus::Refunded;
+    }
     tracing::info!(
-        "Mock Bank transitioned payment_id={} -> {:?}",
-        payment_id,
-        entry.status
+        "Mock Bank refunded payment_id={} amount={} (total_refunded={}/{})",
+        req.payment_id,
+        ref_amount,
+        rec.refunded_amount,
+        rec.captured_amount
     );
-    Ok(Json(entry.clone()))
+    Ok(Json(rec.response.clone()))
+}
+
+async fn void_payment(
+    State(store): State<BankStore>,
+    Json(req): Json<PaymentActionRequest>,
+) -> Result<Json<BankResponse>, StatusCode> {
+    let mut guard = store.write().unwrap();
+    let rec = guard
+        .get_mut(&req.payment_id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    if rec.response.status == BankStatus::Voided {
+        return Ok(Json(rec.response.clone()));
+    }
+    if rec.response.status != BankStatus::Authorized || rec.captured_amount > 0 {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    rec.response.status = BankStatus::Voided;
+    tracing::info!("Mock Bank voided payment_id={}", req.payment_id);
+    Ok(Json(rec.response.clone()))
 }
 
 async fn get_status(
@@ -172,8 +241,7 @@ async fn get_status(
         .read()
         .unwrap()
         .get(&payment_id)
-        .cloned()
-        .map(Json)
+        .map(|rec| Json(rec.response.clone()))
         .ok_or(StatusCode::NOT_FOUND)
 }
 
