@@ -17,7 +17,8 @@ use crate::{
         Payout, RefundRecord, UpsertWebhookRequest,
     },
     middleware::{AuthPrincipal, ensure_merchant_access},
-    providers::BankOutcome,
+    providers::{BankOutcome, BankResponse, BankStatusLookup},
+    workers,
 };
 
 fn normalize_currency(raw: &str) -> Result<String, AppError> {
@@ -754,6 +755,56 @@ pub async fn upsert_merchant_webhook(
     )
     .await?;
     Ok(Json(info))
+}
+
+#[derive(serde::Deserialize)]
+struct BankWebhookPayload {
+    payment_id: Uuid,
+    #[serde(flatten)]
+    bank: BankResponse,
+}
+
+pub async fn handle_bank_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Payment>, AppError> {
+    let secret = state.bank_webhook_secret.as_deref().ok_or_else(|| {
+        AppError::Unauthorized("Inbound bank webhook secret is not configured".into())
+    })?;
+
+    let sig_header = headers
+        .get("X-Bank-Signature")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| AppError::Unauthorized("Missing X-Bank-Signature header".into()))?;
+
+    let now_secs = chrono::Utc::now().timestamp();
+    if !workers::outbox::verify_webhook_signature(secret, sig_header, &body, now_secs, 300) {
+        return Err(AppError::Unauthorized("Invalid X-Bank-Signature".into()));
+    }
+
+    let payload: BankWebhookPayload = serde_json::from_slice(&body)
+        .map_err(|e| AppError::Validation(format!("Invalid bank webhook JSON: {e}")))?;
+
+    let payment = db::payments::fetch_by_id(&state.pool, payload.payment_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Payment {} not found", payload.payment_id)))?;
+
+    let cfg = workers::reconciliation::ReconciliationConfig {
+        not_found_fail_after: std::time::Duration::ZERO,
+        platform_fee_bps: state.platform_fee_bps,
+        ..workers::reconciliation::ReconciliationConfig::default()
+    };
+    let lookup = BankStatusLookup::from(payload.bank);
+    let changed =
+        workers::reconciliation::apply_bank_status_lookup(&state.pool, &payment, lookup, &cfg)
+            .await?;
+
+    if changed && let Some(updated) = db::payments::fetch_by_id(&state.pool, payment.id).await? {
+        return Ok(Json(updated));
+    }
+
+    Ok(Json(payment))
 }
 
 pub async fn get_payment_outbox(

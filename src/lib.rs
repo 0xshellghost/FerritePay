@@ -14,7 +14,7 @@ use axum::{
     routing::{get, post, put},
 };
 use middleware::AuthConfig;
-use providers::MockBankClient;
+use providers::AcquirerRouter;
 use rate_limit::RateLimiter;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -22,7 +22,8 @@ use sqlx::PgPool;
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
-    pub bank_client: MockBankClient,
+    pub bank_client: AcquirerRouter,
+    pub bank_webhook_secret: Option<String>,
     pub rate_limiter: RateLimiter,
     pub auth_config: AuthConfig,
     pub platform_fee_bps: i64,
@@ -64,6 +65,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_check))
         .route("/ready", get(readiness_check))
+        .route("/v1/webhooks/bank", post(api::handle_bank_webhook))
         .merge(v1_routes)
         .layer(from_fn(middleware::request_tracing))
         .with_state(state)

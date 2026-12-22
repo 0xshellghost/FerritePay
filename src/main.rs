@@ -1,7 +1,7 @@
 use paymentgateway::{
     AppState, build_router,
     middleware::AuthConfig,
-    providers::MockBankClient,
+    providers::AcquirerRouter,
     rate_limit::{RateLimitConfig, RateLimiter},
     workers,
 };
@@ -18,6 +18,14 @@ async fn main() {
     let redis_url = env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
     let mock_bank_url =
         env::var("MOCK_BANK_URL").unwrap_or_else(|_| "http://localhost:4000".to_string());
+    let secondary_bank_url = env::var("SECONDARY_BANK_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let bank_webhook_secret = env::var("BANK_WEBHOOK_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let platform_fee_bps = env::var("PLATFORM_FEE_BPS")
         .ok()
         .and_then(|v| v.trim().parse::<i64>().ok())
@@ -44,7 +52,11 @@ async fn main() {
         tracing::warn!("API_KEYS is not set; running in open dev auth mode");
     }
 
-    let bank_client = MockBankClient::new(mock_bank_url);
+    let bank_client = AcquirerRouter::from_urls(mock_bank_url, secondary_bank_url);
+    tracing::info!(
+        "Acquirer router configured with providers: {:?}",
+        bank_client.provider_names()
+    );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let reconciliation_handle = tokio::spawn(workers::reconciliation::run(
@@ -69,6 +81,7 @@ async fn main() {
     let state = AppState {
         pool,
         bank_client,
+        bank_webhook_secret,
         rate_limiter,
         auth_config,
         platform_fee_bps,

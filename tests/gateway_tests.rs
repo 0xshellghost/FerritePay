@@ -12,7 +12,7 @@ use paymentgateway::{
         PaymentStatus, Payout, PayoutStatus, RefundRecord,
     },
     middleware::AuthConfig,
-    providers::{CircuitBreakerConfig, MockBankClient},
+    providers::{AcquirerRouter, CircuitBreakerConfig, MockBankClient},
     rate_limit::RateLimiter,
     workers::{
         outbox::{self, OutboxConfig},
@@ -39,7 +39,11 @@ async fn spawn_app(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     (format!("http://{addr}"), handle)
 }
 
-fn lazy_state(auth_config: AuthConfig, bank_url: String) -> AppState {
+fn lazy_state_with_bank_secret(
+    auth_config: AuthConfig,
+    bank_url: String,
+    bank_webhook_secret: Option<String>,
+) -> AppState {
     let pool = PgPoolOptions::new()
         .acquire_timeout(Duration::from_millis(200))
         .connect_lazy("postgres://postgres:postgres@127.0.0.1:54321/paymentgateway")
@@ -47,17 +51,22 @@ fn lazy_state(auth_config: AuthConfig, bank_url: String) -> AppState {
 
     AppState {
         pool,
-        bank_client: MockBankClient::with_circuit_breaker(
+        bank_client: AcquirerRouter::from(MockBankClient::with_circuit_breaker(
             bank_url,
             CircuitBreakerConfig {
                 failure_threshold: 5,
                 open_duration: Duration::from_secs(10),
             },
-        ),
+        )),
+        bank_webhook_secret,
         rate_limiter: RateLimiter::disabled(),
         auth_config,
         platform_fee_bps: 200,
     }
+}
+
+fn lazy_state(auth_config: AuthConfig, bank_url: String) -> AppState {
+    lazy_state_with_bank_secret(auth_config, bank_url, None)
 }
 
 #[tokio::test]
@@ -253,6 +262,59 @@ async fn payout_requires_idempotency_key_and_valid_payload() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn bank_webhook_rejects_missing_or_invalid_signature() {
+    let (base_url, handle) = spawn_app(build_router(lazy_state_with_bank_secret(
+        AuthConfig::default(),
+        "http://127.0.0.1:4000".into(),
+        Some("whsec_bank_secret".into()),
+    )))
+    .await;
+
+    let client = reqwest::Client::new();
+    let payload = json!({
+        "payment_id": Uuid::new_v4(),
+        "bank_tx_id": "bnk_123",
+        "status": "CAPTURED",
+        "failure_reason": null
+    });
+
+    let missing_sig = client
+        .post(format!("{base_url}/v1/webhooks/bank"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_sig.status(), StatusCode::UNAUTHORIZED);
+
+    let bad_sig = client
+        .post(format!("{base_url}/v1/webhooks/bank"))
+        .header("X-Bank-Signature", "sha256=deadbeef")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sig.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid signature passes HMAC verification and proceeds to DB validation/lookup (500 when DB down)
+    let raw_body = serde_json::to_vec(&payload).unwrap();
+    let valid_sig = format!(
+        "sha256={}",
+        outbox::hmac_sha256_hex(b"whsec_bank_secret", &raw_body)
+    );
+    let authed_bank_call = client
+        .post(format!("{base_url}/v1/webhooks/bank"))
+        .header("X-Bank-Signature", valid_sig)
+        .header("Content-Type", "application/json")
+        .body(raw_body)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(authed_bank_call.status(), StatusCode::UNAUTHORIZED);
+
+    handle.abort();
+}
+
 async fn setup_live_pool() -> sqlx::PgPool {
     dotenvy::dotenv().ok();
     let db_url = std::env::var("DATABASE_URL")
@@ -320,7 +382,8 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
 
     let state = AppState {
         pool: pool.clone(),
-        bank_client: MockBankClient::new(bank_url),
+        bank_client: AcquirerRouter::from(MockBankClient::new(bank_url)),
+        bank_webhook_secret: None,
         rate_limiter: RateLimiter::disabled(),
         auth_config: AuthConfig::default(),
         platform_fee_bps: 200,
@@ -633,10 +696,11 @@ async fn e2e_reconciliation_and_outbox_delivery_and_dead_letter() {
         );
     let (mock_url, mock_handle) = spawn_app(mock_app).await;
 
-    let bank_client = MockBankClient::new(mock_url.clone());
+    let bank_client = AcquirerRouter::from(MockBankClient::new(mock_url.clone()));
     let state = AppState {
         pool: pool.clone(),
         bank_client: bank_client.clone(),
+        bank_webhook_secret: Some("whsec_bank_test".into()),
         rate_limiter: RateLimiter::disabled(),
         auth_config: AuthConfig::default(),
         platform_fee_bps: 200,

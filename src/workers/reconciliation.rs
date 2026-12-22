@@ -7,7 +7,7 @@ use super::read_env_u64;
 use crate::{
     db,
     domain::{AppError, Payment, PaymentStatus},
-    providers::{BankStatusLookup, MockBankClient},
+    providers::{AcquirerRouter, BankStatusLookup},
 };
 
 #[derive(Debug, Clone)]
@@ -114,7 +114,7 @@ fn decide_pending_settlement(
 
 pub async fn run(
     pool: PgPool,
-    bank_client: MockBankClient,
+    bank_client: AcquirerRouter,
     config: ReconciliationConfig,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -150,9 +150,23 @@ pub async fn run(
     }
 }
 
+pub async fn apply_bank_status_lookup(
+    pool: &PgPool,
+    payment: &Payment,
+    lookup: BankStatusLookup,
+    config: &ReconciliationConfig,
+) -> Result<bool, AppError> {
+    match payment.status {
+        PaymentStatus::Pending => reconcile_pending(pool, payment, lookup, config).await,
+        PaymentStatus::Capturing => reconcile_capturing(pool, payment, lookup, config).await,
+        PaymentStatus::Refunding => reconcile_refunding(pool, payment, lookup).await,
+        _ => Ok(false),
+    }
+}
+
 pub async fn reconcile_once(
     pool: &PgPool,
-    bank_client: &MockBankClient,
+    bank_client: &AcquirerRouter,
     config: &ReconciliationConfig,
 ) -> Result<usize, AppError> {
     let stale_duration = ChronoDuration::from_std(config.stale_after)
@@ -164,13 +178,7 @@ pub async fn reconcile_once(
 
     for payment in in_progress {
         let lookup = bank_client.get_status(payment.id).await;
-        let was_settled = match payment.status {
-            PaymentStatus::Pending => reconcile_pending(pool, &payment, lookup, config).await?,
-            PaymentStatus::Capturing => reconcile_capturing(pool, &payment, lookup, config).await?,
-            PaymentStatus::Refunding => reconcile_refunding(pool, &payment, lookup).await?,
-            _ => false,
-        };
-        if was_settled {
+        if apply_bank_status_lookup(pool, &payment, lookup, config).await? {
             settled += 1;
         }
     }

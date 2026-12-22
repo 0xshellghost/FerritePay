@@ -120,6 +120,63 @@ pub fn sign_webhook_body(secret: &str, timestamp: i64, body: &[u8]) -> String {
     format!("sha256={}", hmac_sha256_hex(secret.as_bytes(), &signed))
 }
 
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn verify_webhook_signature(
+    secret: &str,
+    signature_header: &str,
+    body: &[u8],
+    now_secs: i64,
+    max_skew_secs: i64,
+) -> bool {
+    let header = signature_header.trim();
+    if header.is_empty() || secret.is_empty() {
+        return false;
+    }
+
+    if let Some(hex_sig) = header.strip_prefix("sha256=") {
+        let expected = hmac_sha256_hex(secret.as_bytes(), body);
+        return constant_time_eq(
+            expected.as_bytes(),
+            hex_sig.trim().to_ascii_lowercase().as_bytes(),
+        );
+    }
+
+    let mut timestamp: Option<i64> = None;
+    let mut v1_sig: Option<&str> = None;
+    for part in header.split(',') {
+        let part = part.trim();
+        if let Some(t) = part.strip_prefix("t=") {
+            timestamp = t.trim().parse::<i64>().ok();
+        } else if let Some(v) = part.strip_prefix("v1=") {
+            v1_sig = Some(v.trim());
+        }
+    }
+
+    let (Some(ts), Some(sig)) = (timestamp, v1_sig) else {
+        return false;
+    };
+    if (now_secs - ts).abs() > max_skew_secs {
+        return false;
+    }
+
+    let prefix = format!("{ts}.");
+    let mut signed = Vec::with_capacity(prefix.len() + body.len());
+    signed.extend_from_slice(prefix.as_bytes());
+    signed.extend_from_slice(body);
+    let expected = hmac_sha256_hex(secret.as_bytes(), &signed);
+    constant_time_eq(expected.as_bytes(), sig.to_ascii_lowercase().as_bytes())
+}
+
 pub fn compute_retry_delay_secs(retry_count: i32, base_secs: u64, max_secs: u64) -> u64 {
     let shift = retry_count.clamp(0, 30) as u32;
     let factor = 1u64 << shift;
@@ -433,5 +490,37 @@ mod tests {
         assert!(err.contains("500"));
 
         handle.abort();
+    }
+
+    #[test]
+    fn verifies_timestamped_and_raw_webhook_signatures() {
+        let body = br#"{"payment_id":"123","status":"CAPTURED"}"#;
+        let secret = "whsec_bank_test";
+        let now = 1_700_000_000i64;
+
+        let raw_sig = format!("sha256={}", hmac_sha256_hex(secret.as_bytes(), body));
+        assert!(verify_webhook_signature(secret, &raw_sig, body, now, 300));
+        assert!(!verify_webhook_signature(
+            secret,
+            &raw_sig,
+            br#"{"tampered":true}"#,
+            now,
+            300
+        ));
+
+        let ts_hex = sign_webhook_body(secret, now - 10, body)
+            .trim_start_matches("sha256=")
+            .to_string();
+        let ts_header = format!("t={},v1={}", now - 10, ts_hex);
+        assert!(verify_webhook_signature(secret, &ts_header, body, now, 300));
+
+        // Expired timestamp (> 300s skew) must be rejected
+        assert!(!verify_webhook_signature(
+            secret,
+            &ts_header,
+            body,
+            now + 600,
+            300
+        ));
     }
 }
