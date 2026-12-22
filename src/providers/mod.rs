@@ -22,6 +22,8 @@ struct AuthorizeRequest {
 #[derive(Debug, Serialize)]
 struct PaymentActionRequest {
     payment_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    amount: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -30,6 +32,7 @@ enum BankStatus {
     Authorized,
     Captured,
     Refunded,
+    Voided,
     Declined,
 }
 
@@ -38,6 +41,10 @@ struct BankResponse {
     bank_tx_id: String,
     status: BankStatus,
     failure_reason: Option<String>,
+    #[serde(default)]
+    captured_amount: Option<i64>,
+    #[serde(default)]
+    refunded_amount: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,6 +52,7 @@ pub enum BankOutcome {
     Authorized { bank_tx_id: String },
     Captured { bank_tx_id: String },
     Refunded { bank_tx_id: String },
+    Voided { bank_tx_id: String },
     Declined { bank_tx_id: String, reason: String },
     Rejected(String),
     TimeoutOrUnavailable(String),
@@ -52,8 +60,25 @@ pub enum BankOutcome {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BankStatusLookup {
-    Authorized { bank_tx_id: String },
-    Declined { bank_tx_id: String, reason: String },
+    Authorized {
+        bank_tx_id: String,
+    },
+    Captured {
+        bank_tx_id: String,
+        captured_amount: Option<i64>,
+        refunded_amount: Option<i64>,
+    },
+    Refunded {
+        bank_tx_id: String,
+        refunded_amount: Option<i64>,
+    },
+    Voided {
+        bank_tx_id: String,
+    },
+    Declined {
+        bank_tx_id: String,
+        reason: String,
+    },
     NotFound,
     TransientError(String),
 }
@@ -68,6 +93,9 @@ impl From<BankResponse> for BankOutcome {
                 bank_tx_id: data.bank_tx_id,
             },
             BankStatus::Refunded => BankOutcome::Refunded {
+                bank_tx_id: data.bank_tx_id,
+            },
+            BankStatus::Voided => BankOutcome::Voided {
                 bank_tx_id: data.bank_tx_id,
             },
             BankStatus::Declined => BankOutcome::Declined {
@@ -153,14 +181,25 @@ impl MockBankClient {
         self.post_json("/authorize", &body).await
     }
 
-    pub async fn capture(&self, payment_id: Uuid) -> BankOutcome {
-        self.post_json("/capture", &PaymentActionRequest { payment_id })
+    pub async fn capture(&self, payment_id: Uuid, amount: Option<i64>) -> BankOutcome {
+        self.post_json("/capture", &PaymentActionRequest { payment_id, amount })
             .await
     }
 
-    pub async fn refund(&self, payment_id: Uuid) -> BankOutcome {
-        self.post_json("/refund", &PaymentActionRequest { payment_id })
+    pub async fn refund(&self, payment_id: Uuid, amount: Option<i64>) -> BankOutcome {
+        self.post_json("/refund", &PaymentActionRequest { payment_id, amount })
             .await
+    }
+
+    pub async fn void(&self, payment_id: Uuid) -> BankOutcome {
+        self.post_json(
+            "/void",
+            &PaymentActionRequest {
+                payment_id,
+                amount: None,
+            },
+        )
+        .await
     }
 
     pub async fn get_status(&self, payment_id: Uuid) -> BankStatusLookup {
@@ -178,23 +217,32 @@ impl MockBankClient {
             Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
                 BankStatusLookup::NotFound
             }
-            Ok(resp) if resp.status().is_success() => {
-                match Self::decode_bank_response(resp).await {
-                    Ok(BankOutcome::Authorized { bank_tx_id })
-                    | Ok(BankOutcome::Captured { bank_tx_id }) => {
-                        BankStatusLookup::Authorized { bank_tx_id }
-                    }
-                    Ok(BankOutcome::Declined { bank_tx_id, reason }) => {
-                        BankStatusLookup::Declined { bank_tx_id, reason }
-                    }
-                    Ok(BankOutcome::Refunded { .. }) => BankStatusLookup::TransientError(
-                        "Unexpected REFUNDED status for PENDING payment".into(),
-                    ),
-                    Ok(BankOutcome::Rejected(msg))
-                    | Ok(BankOutcome::TimeoutOrUnavailable(msg))
-                    | Err(msg) => BankStatusLookup::TransientError(msg),
-                }
-            }
+            Ok(resp) if resp.status().is_success() => match resp.json::<BankResponse>().await {
+                Ok(data) => match data.status {
+                    BankStatus::Authorized => BankStatusLookup::Authorized {
+                        bank_tx_id: data.bank_tx_id,
+                    },
+                    BankStatus::Captured => BankStatusLookup::Captured {
+                        bank_tx_id: data.bank_tx_id,
+                        captured_amount: data.captured_amount,
+                        refunded_amount: data.refunded_amount,
+                    },
+                    BankStatus::Refunded => BankStatusLookup::Refunded {
+                        bank_tx_id: data.bank_tx_id,
+                        refunded_amount: data.refunded_amount,
+                    },
+                    BankStatus::Voided => BankStatusLookup::Voided {
+                        bank_tx_id: data.bank_tx_id,
+                    },
+                    BankStatus::Declined => BankStatusLookup::Declined {
+                        bank_tx_id: data.bank_tx_id,
+                        reason: data
+                            .failure_reason
+                            .unwrap_or_else(|| "Declined by bank".into()),
+                    },
+                },
+                Err(e) => BankStatusLookup::TransientError(format!("Invalid bank response: {e}")),
+            },
             Ok(resp) => {
                 BankStatusLookup::TransientError(format!("Bank returned HTTP {}", resp.status()))
             }
@@ -216,11 +264,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_authorized_and_capture_responses() {
+    fn maps_authorized_capture_and_void_responses() {
         let auth = BankResponse {
             bank_tx_id: "bnk_123".into(),
             status: BankStatus::Authorized,
             failure_reason: None,
+            captured_amount: None,
+            refunded_amount: None,
         };
         assert_eq!(
             BankOutcome::from(auth),
@@ -233,10 +283,26 @@ mod tests {
             bank_tx_id: "bnk_123".into(),
             status: BankStatus::Captured,
             failure_reason: None,
+            captured_amount: Some(500),
+            refunded_amount: None,
         };
         assert_eq!(
             BankOutcome::from(cap),
             BankOutcome::Captured {
+                bank_tx_id: "bnk_123".into()
+            }
+        );
+
+        let voided = BankResponse {
+            bank_tx_id: "bnk_123".into(),
+            status: BankStatus::Voided,
+            failure_reason: None,
+            captured_amount: None,
+            refunded_amount: None,
+        };
+        assert_eq!(
+            BankOutcome::from(voided),
+            BankOutcome::Voided {
                 bank_tx_id: "bnk_123".into()
             }
         );
@@ -248,6 +314,8 @@ mod tests {
             bank_tx_id: "bnk_456".into(),
             status: BankStatus::Declined,
             failure_reason: None,
+            captured_amount: None,
+            refunded_amount: None,
         };
         assert_eq!(
             BankOutcome::from(resp),
@@ -259,7 +327,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn client_queries_authorize_capture_refund_and_status_endpoints() {
+    async fn client_queries_authorize_capture_refund_void_and_status_endpoints() {
         use axum::{
             Json, Router,
             extract::Path,
@@ -306,6 +374,17 @@ mod tests {
                 }),
             )
             .route(
+                "/void",
+                post(|Json(req): Json<serde_json::Value>| async move {
+                    Json(json!({
+                        "payment_id": req["payment_id"],
+                        "bank_tx_id": "bnk_auth",
+                        "status": "VOIDED",
+                        "failure_reason": null
+                    }))
+                }),
+            )
+            .route(
                 "/status/{payment_id}",
                 get(move |Path(id): Path<Uuid>| async move {
                     if id == known_id {
@@ -335,14 +414,20 @@ mod tests {
             }
         );
         assert_eq!(
-            client.capture(known_id).await,
+            client.capture(known_id, Some(250)).await,
             BankOutcome::Captured {
                 bank_tx_id: "bnk_auth".into()
             }
         );
         assert_eq!(
-            client.refund(known_id).await,
+            client.refund(known_id, Some(250)).await,
             BankOutcome::Refunded {
+                bank_tx_id: "bnk_auth".into()
+            }
+        );
+        assert_eq!(
+            client.void(known_id).await,
+            BankOutcome::Voided {
                 bank_tx_id: "bnk_auth".into()
             }
         );
@@ -417,7 +502,6 @@ mod tests {
         ));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-        // Circuit is now OPEN; third call fast-fails without hitting the bank HTTP endpoint.
         let fast_fail = client.authorize(id, 100, "USD").await;
         assert_eq!(
             fast_fail,

@@ -1,4 +1,4 @@
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::domain::{AccountBalance, AppError, EntryDirection, LedgerEntry, Payment};
@@ -42,6 +42,30 @@ pub fn compute_capture_split(gross_amount: i64, fee_bps: i64) -> Result<(i64, i6
     Ok((merchant_net, fee))
 }
 
+pub fn compute_partial_refund_split(
+    remaining_captured: i64,
+    remaining_fee: i64,
+    refund_amount: i64,
+) -> Result<(i64, i64), AppError> {
+    if refund_amount <= 0 || remaining_captured <= 0 || refund_amount > remaining_captured {
+        return Err(AppError::Validation(
+            "Invalid partial refund amount relative to remaining captured balance".into(),
+        ));
+    }
+
+    let clamped_fee = remaining_fee.clamp(0, remaining_captured);
+    let fee_reversal = if refund_amount == remaining_captured {
+        clamped_fee
+    } else {
+        clamped_fee
+            .checked_mul(refund_amount)
+            .ok_or_else(|| AppError::Validation("Refund fee calculation overflow".into()))?
+            / remaining_captured
+    };
+    let merchant_reversal = refund_amount - fee_reversal;
+    Ok((merchant_reversal, fee_reversal))
+}
+
 pub fn build_capture_legs(
     clearing_account_id: Uuid,
     merchant_account_id: Uuid,
@@ -79,21 +103,44 @@ pub fn build_capture_legs(
     Ok(legs)
 }
 
-pub fn reverse_legs(entries: &[LedgerLeg]) -> Result<Vec<LedgerLeg>, AppError> {
-    let reversed: Vec<LedgerLeg> = entries
-        .iter()
-        .map(|e| LedgerLeg {
-            account_id: e.account_id,
-            direction: match e.direction {
-                EntryDirection::Debit => EntryDirection::Credit,
-                EntryDirection::Credit => EntryDirection::Debit,
-            },
-            amount: e.amount,
-        })
-        .collect();
+pub fn build_partial_refund_legs(
+    clearing_account_id: Uuid,
+    merchant_account_id: Uuid,
+    fee_account_id: Option<Uuid>,
+    remaining_captured: i64,
+    remaining_fee: i64,
+    refund_amount: i64,
+) -> Result<Vec<LedgerLeg>, AppError> {
+    let (merchant_reversal, fee_reversal) =
+        compute_partial_refund_split(remaining_captured, remaining_fee, refund_amount)?;
 
-    validate_balanced(&reversed)?;
-    Ok(reversed)
+    let mut legs = vec![LedgerLeg {
+        account_id: clearing_account_id,
+        direction: EntryDirection::Credit,
+        amount: refund_amount,
+    }];
+
+    if merchant_reversal > 0 {
+        legs.push(LedgerLeg {
+            account_id: merchant_account_id,
+            direction: EntryDirection::Debit,
+            amount: merchant_reversal,
+        });
+    }
+
+    if fee_reversal > 0 {
+        let fee_id = fee_account_id.ok_or_else(|| {
+            AppError::Validation("Fee account ID is required when fee reversal > 0".into())
+        })?;
+        legs.push(LedgerLeg {
+            account_id: fee_id,
+            direction: EntryDirection::Debit,
+            amount: fee_reversal,
+        });
+    }
+
+    validate_balanced(&legs)?;
+    Ok(legs)
 }
 
 pub fn validate_balanced(legs: &[LedgerLeg]) -> Result<(), AppError> {
@@ -192,10 +239,11 @@ async fn insert_legs(
 pub async fn post_capture_entries(
     tx: &mut Transaction<'_, Postgres>,
     payment: &Payment,
+    capture_amount: i64,
     fee_bps: i64,
 ) -> Result<Uuid, AppError> {
     let currency = payment.currency.trim();
-    let (_, fee) = compute_capture_split(payment.amount, fee_bps)?;
+    let (_, fee) = compute_capture_split(capture_amount, fee_bps)?;
 
     let clearing_id = ensure_account(tx, &clearing_account_name(currency), currency).await?;
     let merchant_id = ensure_account(
@@ -210,44 +258,57 @@ pub async fn post_capture_entries(
         None
     };
 
-    let legs = build_capture_legs(clearing_id, merchant_id, fee_id, payment.amount, fee_bps)?;
+    let legs = build_capture_legs(clearing_id, merchant_id, fee_id, capture_amount, fee_bps)?;
     insert_legs(tx, payment.id, &legs).await
 }
 
-pub async fn post_refund_entries(
+pub async fn post_partial_refund_entries(
     tx: &mut Transaction<'_, Postgres>,
     payment: &Payment,
+    refund_amount: i64,
+    remaining_captured_before: i64,
 ) -> Result<Uuid, AppError> {
-    let rows = sqlx::query(
-        r#"
-        SELECT account_id, direction, amount
-        FROM ledger_entries
-        WHERE payment_id = $1
-        ORDER BY created_at ASC
-        "#,
+    let currency = payment.currency.trim();
+    let clearing_id = ensure_account(tx, &clearing_account_name(currency), currency).await?;
+    let merchant_id = ensure_account(
+        tx,
+        &merchant_account_name(payment.merchant_id, currency),
+        currency,
     )
-    .bind(payment.id)
-    .fetch_all(&mut **tx)
     .await?;
 
-    if rows.is_empty() {
-        return Err(AppError::Conflict(format!(
-            "No capture ledger entries found to reverse for payment {}",
-            payment.id
-        )));
-    }
+    let fee_name = fee_account_name(currency);
+    let fee_account_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM accounts WHERE name = $1")
+            .bind(&fee_name)
+            .fetch_optional(&mut **tx)
+            .await?;
 
-    let original_legs: Vec<LedgerLeg> = rows
-        .into_iter()
-        .map(|row| LedgerLeg {
-            account_id: row.get("account_id"),
-            direction: row.get("direction"),
-            amount: row.get("amount"),
-        })
-        .collect();
+    let remaining_fee: i64 = if let Some(fee_id) = fee_account_id {
+        sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(SUM(CASE WHEN direction = 'CREDIT' THEN amount ELSE -amount END), 0)::BIGINT
+            FROM ledger_entries
+            WHERE payment_id = $1 AND account_id = $2
+            "#,
+        )
+        .bind(payment.id)
+        .bind(fee_id)
+        .fetch_one(&mut **tx)
+        .await?
+    } else {
+        0
+    };
 
-    let reversed = reverse_legs(&original_legs)?;
-    insert_legs(tx, payment.id, &reversed).await
+    let legs = build_partial_refund_legs(
+        clearing_id,
+        merchant_id,
+        fee_account_id,
+        remaining_captured_before,
+        remaining_fee,
+        refund_amount,
+    )?;
+    insert_legs(tx, payment.id, &legs).await
 }
 
 pub async fn fetch_entries_by_payment(
@@ -349,18 +410,51 @@ mod tests {
     }
 
     #[test]
-    fn reverses_capture_legs_for_refund_with_zero_net_balance() {
+    fn partial_refunds_reverse_exact_fee_and_merchant_net_without_rounding_drift() {
         let clearing = Uuid::new_v4();
         let merchant = Uuid::new_v4();
         let fee_acc = Uuid::new_v4();
 
-        let capture = build_capture_legs(clearing, merchant, Some(fee_acc), 10_000, 250).unwrap();
-        let refund = reverse_legs(&capture).unwrap();
+        let capture = build_capture_legs(clearing, merchant, Some(fee_acc), 10_000, 200).unwrap();
+        let r1 = build_partial_refund_legs(clearing, merchant, Some(fee_acc), 10_000, 200, 3_333)
+            .unwrap();
+        let fee_debited_1: i64 = r1
+            .iter()
+            .filter(|l| l.account_id == fee_acc)
+            .map(|l| l.amount)
+            .sum();
+
+        let r2 = build_partial_refund_legs(
+            clearing,
+            merchant,
+            Some(fee_acc),
+            10_000 - 3_333,
+            200 - fee_debited_1,
+            3_333,
+        )
+        .unwrap();
+        let fee_debited_2: i64 = r2
+            .iter()
+            .filter(|l| l.account_id == fee_acc)
+            .map(|l| l.amount)
+            .sum();
+
+        let r3 = build_partial_refund_legs(
+            clearing,
+            merchant,
+            Some(fee_acc),
+            10_000 - 6_666,
+            200 - fee_debited_1 - fee_debited_2,
+            3_334,
+        )
+        .unwrap();
 
         let net_for = |acct: Uuid| -> i64 {
             capture
                 .iter()
-                .chain(refund.iter())
+                .chain(r1.iter())
+                .chain(r2.iter())
+                .chain(r3.iter())
                 .filter(|l| l.account_id == acct)
                 .map(|l| match l.direction {
                     EntryDirection::Credit => l.amount,

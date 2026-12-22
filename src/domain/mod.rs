@@ -17,9 +17,12 @@ pub enum PaymentStatus {
     Created,
     Pending,
     Authorized,
+    Capturing,
     Captured,
-    Failed,
+    Refunding,
     Refunded,
+    Voided,
+    Failed,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy, sqlx::Type)]
@@ -47,14 +50,46 @@ pub struct CreatePaymentRequest {
     pub currency: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, Default)]
+pub struct AmountActionRequest {
+    pub amount: Option<i64>,
+}
+
 #[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Payment {
     pub id: Uuid,
     pub merchant_id: Uuid,
     pub amount: i64,
     pub currency: String,
+    pub captured_amount: i64,
+    pub refunded_amount: i64,
     pub status: PaymentStatus,
     pub external_bank_id: Option<String>,
+    pub failure_reason: Option<String>,
+    pub expires_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CaptureRecord {
+    pub id: Uuid,
+    pub payment_id: Uuid,
+    pub amount: i64,
+    pub external_bank_id: Option<String>,
+    pub status: String,
+    pub failure_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct RefundRecord {
+    pub id: Uuid,
+    pub payment_id: Uuid,
+    pub amount: i64,
+    pub external_bank_id: Option<String>,
+    pub status: String,
     pub failure_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

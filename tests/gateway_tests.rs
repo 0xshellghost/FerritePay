@@ -7,7 +7,10 @@ use axum::{
 };
 use paymentgateway::{
     AppState, build_router,
-    domain::{AccountBalance, LedgerEntry, OutboxEvent, OutboxStatus, Payment, PaymentStatus},
+    domain::{
+        AccountBalance, CaptureRecord, LedgerEntry, OutboxEvent, OutboxStatus, Payment,
+        PaymentStatus, RefundRecord,
+    },
     middleware::AuthConfig,
     providers::{CircuitBreakerConfig, MockBankClient},
     rate_limit::RateLimiter,
@@ -173,6 +176,38 @@ async fn auth_middleware_enforces_401_and_403_before_database() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn capture_and_refund_reject_invalid_json_or_non_positive_amount() {
+    let (base_url, handle) = spawn_app(build_router(lazy_state(
+        AuthConfig::default(),
+        "http://127.0.0.1:4000".into(),
+    )))
+    .await;
+
+    let client = reqwest::Client::new();
+    let payment_id = Uuid::new_v4();
+
+    for action in ["capture", "refund"] {
+        let bad_json = client
+            .post(format!("{base_url}/v1/payments/{payment_id}/{action}"))
+            .body("{not-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+
+        let zero_amt = client
+            .post(format!("{base_url}/v1/payments/{payment_id}/{action}"))
+            .json(&json!({ "amount": 0 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(zero_amt.status(), StatusCode::BAD_REQUEST);
+    }
+
+    handle.abort();
+}
+
 async fn setup_live_pool() -> sqlx::PgPool {
     dotenvy::dotenv().ok();
     let db_url = std::env::var("DATABASE_URL")
@@ -221,6 +256,17 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
                     "payment_id": req["payment_id"],
                     "bank_tx_id": "bnk_ref",
                     "status": "REFUNDED",
+                    "failure_reason": null
+                }))
+            }),
+        )
+        .route(
+            "/void",
+            post(|Json(req): Json<Value>| async move {
+                Json(json!({
+                    "payment_id": req["payment_id"],
+                    "bank_tx_id": "bnk_void",
+                    "status": "VOIDED",
                     "failure_reason": null
                 }))
             }),
@@ -324,6 +370,108 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
         .unwrap();
     assert_eq!(after_refund[0].balance, 0);
 
+    // 6. Partial capture + two partial refunds clear remaining balance with zero fee drift
+    let partial_pay: Payment = client
+        .post(format!("{gw_url}/v1/payments"))
+        .header("Idempotency-Key", format!("partial-{}", Uuid::new_v4()))
+        .json(&json!({ "merchant_id": merchant_id, "amount": 10_000, "currency": "USD" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let cap1: Payment = client
+        .post(format!("{gw_url}/v1/payments/{}/capture", partial_pay.id))
+        .header("Idempotency-Key", "cap-1")
+        .json(&json!({ "amount": 6_000 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cap1.captured_amount, 6_000);
+    assert_eq!(cap1.status, PaymentStatus::Captured);
+
+    let captures: Vec<CaptureRecord> = client
+        .get(format!("{gw_url}/v1/payments/{}/captures", partial_pay.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(captures.len(), 1);
+
+    let ref1: Payment = client
+        .post(format!("{gw_url}/v1/payments/{}/refund", partial_pay.id))
+        .header("Idempotency-Key", "ref-1")
+        .json(&json!({ "amount": 2_000 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ref1.refunded_amount, 2_000);
+    assert_eq!(ref1.status, PaymentStatus::Captured);
+
+    let ref2: Payment = client
+        .post(format!("{gw_url}/v1/payments/{}/refund", partial_pay.id))
+        .header("Idempotency-Key", "ref-2")
+        .json(&json!({ "amount": 4_000 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ref2.refunded_amount, 6_000);
+    assert_eq!(ref2.status, PaymentStatus::Refunded);
+
+    let refunds: Vec<RefundRecord> = client
+        .get(format!("{gw_url}/v1/payments/{}/refunds", partial_pay.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refunds.len(), 2);
+
+    let after_partial_refund: Vec<AccountBalance> = client
+        .get(format!("{gw_url}/v1/merchants/{merchant_id}/balances"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_partial_refund[0].balance, 0);
+
+    // 7. Void an authorized payment before capture
+    let to_void: Payment = client
+        .post(format!("{gw_url}/v1/payments"))
+        .header("Idempotency-Key", format!("void-{}", Uuid::new_v4()))
+        .json(&json!({ "merchant_id": merchant_id, "amount": 3_000, "currency": "USD" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let voided_resp = client
+        .post(format!("{gw_url}/v1/payments/{}/void", to_void.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(voided_resp.status(), StatusCode::OK);
+    let voided: Payment = voided_resp.json().await.unwrap();
+    assert_eq!(voided.status, PaymentStatus::Voided);
+
     gw_handle.abort();
     bank_handle.abort();
 }
@@ -425,6 +573,7 @@ async fn e2e_reconciliation_and_outbox_delivery_and_dead_letter() {
         stale_after: Duration::ZERO,
         not_found_fail_after: Duration::from_secs(60),
         batch_size: 50,
+        platform_fee_bps: 200,
     };
     let settled = reconciliation::reconcile_once(&pool, &bank_client, &recon_cfg)
         .await

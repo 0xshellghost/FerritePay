@@ -50,7 +50,7 @@ async fn main() {
     let reconciliation_handle = tokio::spawn(workers::reconciliation::run(
         pool.clone(),
         bank_client.clone(),
-        workers::reconciliation::ReconciliationConfig::from_env(),
+        workers::reconciliation::ReconciliationConfig::from_env(platform_fee_bps),
         shutdown_rx.clone(),
     ));
 

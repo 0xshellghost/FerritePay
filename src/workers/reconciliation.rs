@@ -6,7 +6,7 @@ use tokio::sync::watch;
 use super::read_env_u64;
 use crate::{
     db,
-    domain::{AppError, PaymentStatus},
+    domain::{AppError, Payment, PaymentStatus},
     providers::{BankStatusLookup, MockBankClient},
 };
 
@@ -16,6 +16,7 @@ pub struct ReconciliationConfig {
     pub stale_after: Duration,
     pub not_found_fail_after: Duration,
     pub batch_size: i64,
+    pub platform_fee_bps: i64,
 }
 
 impl Default for ReconciliationConfig {
@@ -25,13 +26,17 @@ impl Default for ReconciliationConfig {
             stale_after: Duration::from_secs(10),
             not_found_fail_after: Duration::from_secs(60),
             batch_size: 50,
+            platform_fee_bps: 200,
         }
     }
 }
 
 impl ReconciliationConfig {
-    pub fn from_env() -> Self {
-        let mut cfg = Self::default();
+    pub fn from_env(platform_fee_bps: i64) -> Self {
+        let mut cfg = Self {
+            platform_fee_bps,
+            ..Self::default()
+        };
         if let Some(secs) = read_env_u64("RECONCILIATION_INTERVAL_SECS") {
             cfg.poll_interval = Duration::from_secs(secs.max(1));
         }
@@ -53,17 +58,30 @@ struct SettlementDecision {
     event_type: &'static str,
 }
 
-fn decide_settlement(
+fn decide_pending_settlement(
     lookup: BankStatusLookup,
     payment_age: ChronoDuration,
     not_found_fail_after: Duration,
 ) -> Option<SettlementDecision> {
     match lookup {
-        BankStatusLookup::Authorized { bank_tx_id } => Some(SettlementDecision {
+        BankStatusLookup::Authorized { bank_tx_id }
+        | BankStatusLookup::Captured { bank_tx_id, .. } => Some(SettlementDecision {
             status: PaymentStatus::Authorized,
             external_bank_id: Some(bank_tx_id),
             failure_reason: None,
             event_type: "payment.authorized",
+        }),
+        BankStatusLookup::Refunded { bank_tx_id, .. } => Some(SettlementDecision {
+            status: PaymentStatus::Authorized,
+            external_bank_id: Some(bank_tx_id),
+            failure_reason: None,
+            event_type: "payment.authorized",
+        }),
+        BankStatusLookup::Voided { bank_tx_id } => Some(SettlementDecision {
+            status: PaymentStatus::Voided,
+            external_bank_id: Some(bank_tx_id),
+            failure_reason: None,
+            event_type: "payment.voided",
         }),
         BankStatusLookup::Declined { bank_tx_id, reason } => Some(SettlementDecision {
             status: PaymentStatus::Failed,
@@ -141,34 +159,168 @@ pub async fn reconcile_once(
         .unwrap_or_else(|_| ChronoDuration::seconds(10));
     let cutoff: DateTime<Utc> = Utc::now() - stale_duration;
 
-    let stuck_payments = db::payments::fetch_stuck_pending(pool, cutoff, config.batch_size).await?;
+    let mut settled = db::payments::expire_stale_authorizations(pool, config.batch_size).await?;
+    let in_progress = db::payments::fetch_in_progress(pool, cutoff, config.batch_size).await?;
 
-    let mut settled = 0usize;
-
-    for payment in stuck_payments {
+    for payment in in_progress {
         let lookup = bank_client.get_status(payment.id).await;
-        let age = Utc::now() - payment.created_at;
-
-        let Some(decision) = decide_settlement(lookup, age, config.not_found_fail_after) else {
-            continue;
+        let was_settled = match payment.status {
+            PaymentStatus::Pending => reconcile_pending(pool, &payment, lookup, config).await?,
+            PaymentStatus::Capturing => reconcile_capturing(pool, &payment, lookup, config).await?,
+            PaymentStatus::Refunding => reconcile_refunding(pool, &payment, lookup).await?,
+            _ => false,
         };
-
-        if let Some(updated) = db::payments::settle_pending_with_outbox(
-            pool,
-            payment.id,
-            decision.status,
-            decision.external_bank_id.as_deref(),
-            decision.failure_reason.as_deref(),
-            decision.event_type,
-        )
-        .await?
-        {
-            tracing::info!("Reconciled payment {} -> {:?}", updated.id, updated.status);
+        if was_settled {
             settled += 1;
         }
     }
 
     Ok(settled)
+}
+
+async fn reconcile_pending(
+    pool: &PgPool,
+    payment: &Payment,
+    lookup: BankStatusLookup,
+    config: &ReconciliationConfig,
+) -> Result<bool, AppError> {
+    let age = Utc::now() - payment.created_at;
+    let Some(decision) = decide_pending_settlement(lookup, age, config.not_found_fail_after) else {
+        return Ok(false);
+    };
+
+    if let Some(updated) = db::payments::settle_pending_with_outbox(
+        pool,
+        payment.id,
+        decision.status,
+        decision.external_bank_id.as_deref(),
+        decision.failure_reason.as_deref(),
+        decision.event_type,
+    )
+    .await?
+    {
+        tracing::info!("Reconciled payment {} -> {:?}", updated.id, updated.status);
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+async fn reconcile_capturing(
+    pool: &PgPool,
+    payment: &Payment,
+    lookup: BankStatusLookup,
+    config: &ReconciliationConfig,
+) -> Result<bool, AppError> {
+    let Some(pending_cap) = db::payments::fetch_pending_capture(pool, payment.id).await? else {
+        return Ok(false);
+    };
+
+    match lookup {
+        BankStatusLookup::Captured {
+            bank_tx_id,
+            captured_amount,
+            ..
+        } => {
+            let expected_total = payment.captured_amount + pending_cap.amount;
+            let bank_applied = captured_amount.is_none_or(|amt| amt >= expected_total);
+            if bank_applied {
+                db::payments::complete_capture(
+                    pool,
+                    payment.id,
+                    pending_cap.id,
+                    Some(&bank_tx_id),
+                    config.platform_fee_bps,
+                )
+                .await?;
+            } else {
+                db::payments::fail_capture(
+                    pool,
+                    payment.id,
+                    pending_cap.id,
+                    "Partial capture not applied at bank",
+                )
+                .await?;
+            }
+            Ok(true)
+        }
+        BankStatusLookup::Authorized { .. }
+        | BankStatusLookup::Declined { .. }
+        | BankStatusLookup::NotFound => {
+            db::payments::fail_capture(
+                pool,
+                payment.id,
+                pending_cap.id,
+                "Capture not settled at bank",
+            )
+            .await?;
+            Ok(true)
+        }
+        BankStatusLookup::TransientError(err) => {
+            tracing::warn!(
+                "Transient bank error reconciling CAPTURING {}: {err}",
+                payment.id
+            );
+            Ok(false)
+        }
+        BankStatusLookup::Refunded { .. } | BankStatusLookup::Voided { .. } => Ok(false),
+    }
+}
+
+async fn reconcile_refunding(
+    pool: &PgPool,
+    payment: &Payment,
+    lookup: BankStatusLookup,
+) -> Result<bool, AppError> {
+    let Some(pending_ref) = db::payments::fetch_pending_refund(pool, payment.id).await? else {
+        return Ok(false);
+    };
+
+    match lookup {
+        BankStatusLookup::Refunded { bank_tx_id, .. } => {
+            db::payments::complete_refund(pool, payment.id, pending_ref.id, Some(&bank_tx_id))
+                .await?;
+            Ok(true)
+        }
+        BankStatusLookup::Captured {
+            bank_tx_id,
+            refunded_amount,
+            ..
+        } => {
+            let expected_total = payment.refunded_amount + pending_ref.amount;
+            if refunded_amount.is_some_and(|amt| amt >= expected_total) {
+                db::payments::complete_refund(pool, payment.id, pending_ref.id, Some(&bank_tx_id))
+                    .await?;
+            } else {
+                db::payments::fail_refund(
+                    pool,
+                    payment.id,
+                    pending_ref.id,
+                    "Refund not applied at bank",
+                )
+                .await?;
+            }
+            Ok(true)
+        }
+        BankStatusLookup::NotFound | BankStatusLookup::Declined { .. } => {
+            db::payments::fail_refund(
+                pool,
+                payment.id,
+                pending_ref.id,
+                "Refund not settled at bank",
+            )
+            .await?;
+            Ok(true)
+        }
+        BankStatusLookup::TransientError(err) => {
+            tracing::warn!(
+                "Transient bank error reconciling REFUNDING {}: {err}",
+                payment.id
+            );
+            Ok(false)
+        }
+        BankStatusLookup::Authorized { .. } | BankStatusLookup::Voided { .. } => Ok(false),
+    }
 }
 
 #[cfg(test)]
@@ -177,7 +329,7 @@ mod tests {
 
     #[test]
     fn settles_authorized_and_declined_from_bank() {
-        let auth = decide_settlement(
+        let auth = decide_pending_settlement(
             BankStatusLookup::Authorized {
                 bank_tx_id: "bnk_1".into(),
             },
@@ -194,7 +346,7 @@ mod tests {
             })
         );
 
-        let decl = decide_settlement(
+        let decl = decide_pending_settlement(
             BankStatusLookup::Declined {
                 bank_tx_id: "bnk_2".into(),
                 reason: "Insufficient funds".into(),
@@ -215,14 +367,14 @@ mod tests {
 
     #[test]
     fn waits_before_failing_not_found_payments() {
-        let too_early = decide_settlement(
+        let too_early = decide_pending_settlement(
             BankStatusLookup::NotFound,
             ChronoDuration::seconds(20),
             Duration::from_secs(60),
         );
         assert_eq!(too_early, None);
 
-        let expired = decide_settlement(
+        let expired = decide_pending_settlement(
             BankStatusLookup::NotFound,
             ChronoDuration::seconds(65),
             Duration::from_secs(60),
@@ -240,7 +392,7 @@ mod tests {
 
     #[test]
     fn leaves_pending_on_transient_error() {
-        let res = decide_settlement(
+        let res = decide_pending_settlement(
             BankStatusLookup::TransientError("timeout".into()),
             ChronoDuration::seconds(120),
             Duration::from_secs(60),

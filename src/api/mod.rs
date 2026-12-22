@@ -1,5 +1,6 @@
 use axum::{
     Extension, Json,
+    body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
@@ -11,8 +12,9 @@ use crate::{
     AppState,
     db::{self, idempotency::ClaimResult},
     domain::{
-        AccountBalance, AppError, CreatePaymentRequest, LedgerEntry, MerchantWebhookInfo,
-        OutboxEvent, Payment, PaymentStatus, UpsertWebhookRequest,
+        AccountBalance, AmountActionRequest, AppError, CaptureRecord, CreatePaymentRequest,
+        LedgerEntry, MerchantWebhookInfo, OutboxEvent, Payment, PaymentStatus, RefundRecord,
+        UpsertWebhookRequest,
     },
     middleware::{AuthPrincipal, ensure_merchant_access},
     providers::BankOutcome,
@@ -35,9 +37,34 @@ fn validate_and_normalize_request(
     Ok(payload)
 }
 
+fn hash_bytes(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
 fn hash_request(payload: &CreatePaymentRequest) -> Result<String, AppError> {
     let req_bytes = serde_json::to_vec(payload)?;
-    Ok(hex::encode(Sha256::digest(&req_bytes)))
+    Ok(hash_bytes(&req_bytes))
+}
+
+fn extract_optional_idempotency_key(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("Idempotency-Key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_optional_amount(body: &Bytes) -> Result<Option<i64>, AppError> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let req: AmountActionRequest = serde_json::from_slice(body)
+        .map_err(|e| AppError::Validation(format!("Invalid JSON body: {e}")))?;
+    if matches!(req.amount, Some(amt) if amt <= 0) {
+        return Err(AppError::Validation("amount must be greater than 0".into()));
+    }
+    Ok(req.amount)
 }
 
 pub async fn create_payment(
@@ -46,13 +73,8 @@ pub async fn create_payment(
     headers: HeaderMap,
     Json(payload): Json<CreatePaymentRequest>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
-    let idempotency_key = headers
-        .get("Idempotency-Key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::MissingHeader("Idempotency-Key".into()))?
-        .to_string();
+    let idempotency_key = extract_optional_idempotency_key(&headers)
+        .ok_or_else(|| AppError::MissingHeader("Idempotency-Key".into()))?;
 
     let payload = validate_and_normalize_request(payload)?;
     ensure_merchant_access(principal.as_deref(), payload.merchant_id)?;
@@ -68,41 +90,15 @@ pub async fn create_payment(
     )
     .await?
     {
-        if existing.request_hash != request_hash {
-            return Err(AppError::Unprocessable(
-                "Idempotency-Key already used with a different request payload".into(),
-            ));
-        }
-
-        return match (existing.response_status, existing.response_body) {
-            (Some(code), Some(json_body)) => {
-                let status = StatusCode::from_u16(code as u16).unwrap_or(StatusCode::OK);
-                if status == StatusCode::ACCEPTED
-                    && let Some(payment_id) = json_body
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| Uuid::parse_str(s).ok())
-                    && let Some(latest) = db::payments::fetch_by_id(&mut *tx, payment_id).await?
-                    && latest.status != PaymentStatus::Pending
-                {
-                    let updated_json = serde_json::to_value(&latest)?;
-                    db::idempotency::save_response(
-                        &mut *tx,
-                        payload.merchant_id,
-                        &idempotency_key,
-                        StatusCode::CREATED.as_u16() as i16,
-                        &updated_json,
-                    )
-                    .await?;
-                    tx.commit().await?;
-                    return Ok((StatusCode::CREATED, Json(updated_json)));
-                }
-                Ok((status, Json(json_body)))
-            }
-            _ => Err(AppError::Conflict(
-                "A request with this Idempotency-Key is currently in flight".into(),
-            )),
-        };
+        return replay_idempotency_record(
+            tx,
+            payload.merchant_id,
+            &idempotency_key,
+            &request_hash,
+            existing,
+            StatusCode::CREATED,
+        )
+        .await;
     }
 
     let pending_payment = db::payments::insert_pending(
@@ -170,6 +166,9 @@ pub async fn create_payment(
         }
         | BankOutcome::Refunded {
             bank_tx_id: err_msg,
+        }
+        | BankOutcome::Voided {
+            bank_tx_id: err_msg,
         } => {
             tracing::warn!(
                 "Bank timeout/unexpected response for payment {}: {}. Leaving in PENDING for reconciliation.",
@@ -193,6 +192,54 @@ pub async fn create_payment(
     tx.commit().await?;
 
     Ok((http_status, Json(response_json)))
+}
+
+async fn replay_idempotency_record(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    merchant_id: Uuid,
+    idempotency_key: &str,
+    request_hash: &str,
+    existing: db::idempotency::ExistingIdempotencyRecord,
+    settled_status: StatusCode,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    if existing.request_hash != request_hash {
+        return Err(AppError::Unprocessable(
+            "Idempotency-Key already used with a different request payload".into(),
+        ));
+    }
+
+    match (existing.response_status, existing.response_body) {
+        (Some(code), Some(json_body)) => {
+            let status = StatusCode::from_u16(code as u16).unwrap_or(StatusCode::OK);
+            if status == StatusCode::ACCEPTED
+                && let Some(payment_id) = json_body
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                && let Some(latest) = db::payments::fetch_by_id(&mut *tx, payment_id).await?
+                && !matches!(
+                    latest.status,
+                    PaymentStatus::Pending | PaymentStatus::Capturing | PaymentStatus::Refunding
+                )
+            {
+                let updated_json = serde_json::to_value(&latest)?;
+                db::idempotency::save_response(
+                    &mut *tx,
+                    merchant_id,
+                    idempotency_key,
+                    settled_status.as_u16() as i16,
+                    &updated_json,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok((settled_status, Json(updated_json)));
+            }
+            Ok((status, Json(json_body)))
+        }
+        _ => Err(AppError::Conflict(
+            "A request with this Idempotency-Key is currently in flight".into(),
+        )),
+    }
 }
 
 async fn settle_or_fetch(
@@ -219,28 +266,6 @@ async fn settle_or_fetch(
             .await?
             .unwrap_or(pending_payment)),
     }
-}
-
-async fn ensure_payment_status(
-    pool: &sqlx::PgPool,
-    payment_id: Uuid,
-    expected: PaymentStatus,
-    action: &str,
-    principal: Option<&AuthPrincipal>,
-) -> Result<(), AppError> {
-    let existing = db::payments::fetch_by_id(pool, payment_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
-
-    ensure_merchant_access(principal, existing.merchant_id)?;
-
-    if existing.status != expected {
-        return Err(AppError::Conflict(format!(
-            "Cannot {action} payment {payment_id} in status {:?}",
-            existing.status
-        )));
-    }
-    Ok(())
 }
 
 fn map_bank_action_error(action: &str, outcome: BankOutcome) -> AppError {
@@ -271,53 +296,295 @@ pub async fn get_payment(
     Ok(Json(payment))
 }
 
+async fn claim_action_idempotency(
+    pool: &sqlx::PgPool,
+    merchant_id: Uuid,
+    scoped_key: &str,
+    request_hash: &str,
+) -> Result<Option<(StatusCode, Json<Value>)>, AppError> {
+    let mut tx = pool.begin().await?;
+    let claimed =
+        db::idempotency::claim_key(&mut tx, merchant_id, scoped_key, request_hash).await?;
+    match claimed {
+        ClaimResult::Claimed => {
+            tx.commit().await?;
+            Ok(None)
+        }
+        ClaimResult::Existing(existing) => {
+            let replayed = replay_idempotency_record(
+                tx,
+                merchant_id,
+                scoped_key,
+                request_hash,
+                existing,
+                StatusCode::OK,
+            )
+            .await?;
+            Ok(Some(replayed))
+        }
+    }
+}
+
+async fn save_action_idempotency(
+    pool: &sqlx::PgPool,
+    merchant_id: Uuid,
+    scoped_key: Option<&str>,
+    status: StatusCode,
+    payment: &Payment,
+) -> Result<Json<Value>, AppError> {
+    let json = serde_json::to_value(payment)?;
+    if let Some(key) = scoped_key {
+        db::idempotency::save_response(pool, merchant_id, key, status.as_u16() as i16, &json)
+            .await?;
+    }
+    Ok(Json(json))
+}
+
 pub async fn capture_payment(
     State(state): State<AppState>,
     principal: Option<Extension<AuthPrincipal>>,
+    headers: HeaderMap,
     Path(payment_id): Path<Uuid>,
-) -> Result<Json<Payment>, AppError> {
-    ensure_payment_status(
-        &state.pool,
-        payment_id,
-        PaymentStatus::Authorized,
-        "capture",
-        principal.as_deref(),
-    )
-    .await?;
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let requested_amount = parse_optional_amount(&body)?;
+    let existing = db::payments::fetch_by_id(&state.pool, payment_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
+    ensure_merchant_access(principal.as_deref(), existing.merchant_id)?;
 
-    match state.bank_client.capture(payment_id).await {
-        BankOutcome::Captured { .. } => {}
-        other => return Err(map_bank_action_error("capture", other)),
+    let scoped_key =
+        extract_optional_idempotency_key(&headers).map(|k| format!("capture:{payment_id}:{k}"));
+    let request_hash = hash_bytes(&serde_json::to_vec(&AmountActionRequest {
+        amount: requested_amount,
+    })?);
+
+    if let Some(key) = &scoped_key
+        && let Some(replayed) =
+            claim_action_idempotency(&state.pool, existing.merchant_id, key, &request_hash).await?
+    {
+        return Ok(replayed);
     }
 
-    let captured =
-        db::payments::capture_authorized_payment(&state.pool, payment_id, state.platform_fee_bps)
-            .await?;
+    let (capturing_payment, capture_rec) =
+        match db::payments::begin_capture(&state.pool, payment_id, requested_amount).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(key) = &scoped_key {
+                    let msg = serde_json::json!({ "error": err.to_string() });
+                    let _ = db::idempotency::save_response(
+                        &state.pool,
+                        existing.merchant_id,
+                        key,
+                        StatusCode::CONFLICT.as_u16() as i16,
+                        &msg,
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
+        };
 
-    Ok(Json(captured))
+    match state
+        .bank_client
+        .capture(payment_id, Some(capture_rec.amount))
+        .await
+    {
+        BankOutcome::Captured { bank_tx_id } => {
+            let captured = db::payments::complete_capture(
+                &state.pool,
+                payment_id,
+                capture_rec.id,
+                Some(&bank_tx_id),
+                state.platform_fee_bps,
+            )
+            .await?;
+            let json = save_action_idempotency(
+                &state.pool,
+                existing.merchant_id,
+                scoped_key.as_deref(),
+                StatusCode::OK,
+                &captured,
+            )
+            .await?;
+            Ok((StatusCode::OK, json))
+        }
+        BankOutcome::TimeoutOrUnavailable(err_msg) => {
+            tracing::warn!(
+                "Bank timeout during capture for payment {}: {}. Leaving in CAPTURING for reconciliation.",
+                payment_id,
+                err_msg
+            );
+            let json = save_action_idempotency(
+                &state.pool,
+                existing.merchant_id,
+                scoped_key.as_deref(),
+                StatusCode::ACCEPTED,
+                &capturing_payment,
+            )
+            .await?;
+            Ok((StatusCode::ACCEPTED, json))
+        }
+        other => {
+            let app_err = map_bank_action_error("capture", other);
+            db::payments::fail_capture(
+                &state.pool,
+                payment_id,
+                capture_rec.id,
+                &app_err.to_string(),
+            )
+            .await?;
+            Err(app_err)
+        }
+    }
 }
 
 pub async fn refund_payment(
     State(state): State<AppState>,
     principal: Option<Extension<AuthPrincipal>>,
+    headers: HeaderMap,
     Path(payment_id): Path<Uuid>,
-) -> Result<Json<Payment>, AppError> {
-    ensure_payment_status(
-        &state.pool,
-        payment_id,
-        PaymentStatus::Captured,
-        "refund",
-        principal.as_deref(),
-    )
-    .await?;
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let requested_amount = parse_optional_amount(&body)?;
+    let existing = db::payments::fetch_by_id(&state.pool, payment_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
+    ensure_merchant_access(principal.as_deref(), existing.merchant_id)?;
 
-    match state.bank_client.refund(payment_id).await {
-        BankOutcome::Refunded { .. } => {}
-        other => return Err(map_bank_action_error("refund", other)),
+    let scoped_key =
+        extract_optional_idempotency_key(&headers).map(|k| format!("refund:{payment_id}:{k}"));
+    let request_hash = hash_bytes(&serde_json::to_vec(&AmountActionRequest {
+        amount: requested_amount,
+    })?);
+
+    if let Some(key) = &scoped_key
+        && let Some(replayed) =
+            claim_action_idempotency(&state.pool, existing.merchant_id, key, &request_hash).await?
+    {
+        return Ok(replayed);
     }
 
-    let refunded = db::payments::refund_captured_payment(&state.pool, payment_id).await?;
-    Ok(Json(refunded))
+    let (refunding_payment, refund_rec) =
+        match db::payments::begin_refund(&state.pool, payment_id, requested_amount).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(key) = &scoped_key {
+                    let msg = serde_json::json!({ "error": err.to_string() });
+                    let _ = db::idempotency::save_response(
+                        &state.pool,
+                        existing.merchant_id,
+                        key,
+                        StatusCode::CONFLICT.as_u16() as i16,
+                        &msg,
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
+        };
+
+    match state
+        .bank_client
+        .refund(payment_id, Some(refund_rec.amount))
+        .await
+    {
+        BankOutcome::Refunded { bank_tx_id } | BankOutcome::Captured { bank_tx_id } => {
+            let refunded = db::payments::complete_refund(
+                &state.pool,
+                payment_id,
+                refund_rec.id,
+                Some(&bank_tx_id),
+            )
+            .await?;
+            let json = save_action_idempotency(
+                &state.pool,
+                existing.merchant_id,
+                scoped_key.as_deref(),
+                StatusCode::OK,
+                &refunded,
+            )
+            .await?;
+            Ok((StatusCode::OK, json))
+        }
+        BankOutcome::TimeoutOrUnavailable(err_msg) => {
+            tracing::warn!(
+                "Bank timeout during refund for payment {}: {}. Leaving in REFUNDING for reconciliation.",
+                payment_id,
+                err_msg
+            );
+            let json = save_action_idempotency(
+                &state.pool,
+                existing.merchant_id,
+                scoped_key.as_deref(),
+                StatusCode::ACCEPTED,
+                &refunding_payment,
+            )
+            .await?;
+            Ok((StatusCode::ACCEPTED, json))
+        }
+        other => {
+            let app_err = map_bank_action_error("refund", other);
+            db::payments::fail_refund(&state.pool, payment_id, refund_rec.id, &app_err.to_string())
+                .await?;
+            Err(app_err)
+        }
+    }
+}
+
+pub async fn void_payment(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
+    Path(payment_id): Path<Uuid>,
+) -> Result<Json<Payment>, AppError> {
+    let existing = db::payments::fetch_by_id(&state.pool, payment_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
+
+    ensure_merchant_access(principal.as_deref(), existing.merchant_id)?;
+
+    if existing.status != PaymentStatus::Authorized || existing.captured_amount > 0 {
+        return Err(AppError::Conflict(format!(
+            "Cannot void payment {payment_id} in status {:?} (captured_amount={})",
+            existing.status, existing.captured_amount
+        )));
+    }
+
+    match state.bank_client.void(payment_id).await {
+        BankOutcome::Voided { .. } => {}
+        other => return Err(map_bank_action_error("void", other)),
+    }
+
+    let voided = db::payments::void_authorized_payment(&state.pool, payment_id).await?;
+    Ok(Json(voided))
+}
+
+pub async fn get_payment_captures(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
+    Path(payment_id): Path<Uuid>,
+) -> Result<Json<Vec<CaptureRecord>>, AppError> {
+    let payment = db::payments::fetch_by_id(&state.pool, payment_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
+
+    ensure_merchant_access(principal.as_deref(), payment.merchant_id)?;
+    let captures = db::payments::fetch_captures_by_payment(&state.pool, payment_id).await?;
+    Ok(Json(captures))
+}
+
+pub async fn get_payment_refunds(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
+    Path(payment_id): Path<Uuid>,
+) -> Result<Json<Vec<RefundRecord>>, AppError> {
+    let payment = db::payments::fetch_by_id(&state.pool, payment_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
+
+    ensure_merchant_access(principal.as_deref(), payment.merchant_id)?;
+    let refunds = db::payments::fetch_refunds_by_payment(&state.pool, payment_id).await?;
+    Ok(Json(refunds))
 }
 
 pub async fn get_payment_ledger(
@@ -446,6 +713,19 @@ mod tests {
         ));
         assert!(matches!(
             validate_and_normalize_request(sample_req(100, "€")),
+            Err(AppError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn parses_empty_or_json_optional_amount() {
+        assert_eq!(parse_optional_amount(&Bytes::new()).unwrap(), None);
+        assert_eq!(
+            parse_optional_amount(&Bytes::from_static(br#"{"amount": 2500}"#)).unwrap(),
+            Some(2500)
+        );
+        assert!(matches!(
+            parse_optional_amount(&Bytes::from_static(b"{not-json")),
             Err(AppError::Validation(_))
         ));
     }
