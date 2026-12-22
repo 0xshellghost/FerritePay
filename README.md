@@ -175,6 +175,12 @@ Terminal 2 (FerritePay on `:3000`):
 cargo run --bin ferritepay
 ```
 
+Optional Terminal 3 (Live Terminal Dashboard):
+
+```bash
+cargo run --bin ferritepay-tui
+```
+
 Verify Postgres and Redis connectivity:
 
 ```bash
