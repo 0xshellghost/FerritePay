@@ -72,5 +72,15 @@ pub async fn setup_test_pool(max_connections: u32) -> PgPool {
         .await
         .expect("Failed to connect to isolated test database");
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+    if db_name.ends_with("_test") {
+        sqlx::query(
+            "TRUNCATE TABLE audit_logs, api_keys, outbox_events, merchant_webhooks, idempotency_keys, captures, refunds, ledger_entries, payouts, payments, accounts CASCADE",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
     pool
 }
