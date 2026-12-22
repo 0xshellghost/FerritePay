@@ -1,13 +1,21 @@
 use sqlx::{PgPool, Postgres, Transaction};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
-use crate::domain::{AccountBalance, AppError, EntryDirection, LedgerEntry, Payment};
+use crate::domain::{AccountBalance, AppError, EntryDirection, LedgerEntry, Payment, Payout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerLeg {
     pub account_id: Uuid,
     pub direction: EntryDirection,
     pub amount: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountDelta {
+    pub account_id: Uuid,
+    pub credit_delta: i64,
+    pub debit_delta: i64,
 }
 
 pub fn clearing_account_name(currency: &str) -> String {
@@ -20,6 +28,10 @@ pub fn merchant_account_name(merchant_id: Uuid, currency: &str) -> String {
 
 pub fn fee_account_name(currency: &str) -> String {
     format!("platform_fees_{currency}")
+}
+
+pub fn bank_payout_account_name(currency: &str) -> String {
+    format!("bank_payouts_{currency}")
 }
 
 pub fn compute_capture_split(gross_amount: i64, fee_bps: i64) -> Result<(i64, i64), AppError> {
@@ -143,6 +155,65 @@ pub fn build_partial_refund_legs(
     Ok(legs)
 }
 
+pub fn build_payout_legs(
+    merchant_account_id: Uuid,
+    bank_payout_account_id: Uuid,
+    amount: i64,
+) -> Result<Vec<LedgerLeg>, AppError> {
+    if amount <= 0 {
+        return Err(AppError::Validation(
+            "Payout amount must be greater than 0".into(),
+        ));
+    }
+
+    let legs = vec![
+        LedgerLeg {
+            account_id: merchant_account_id,
+            direction: EntryDirection::Debit,
+            amount,
+        },
+        LedgerLeg {
+            account_id: bank_payout_account_id,
+            direction: EntryDirection::Credit,
+            amount,
+        },
+    ];
+
+    validate_balanced(&legs)?;
+    Ok(legs)
+}
+
+pub fn aggregate_sorted_account_deltas(legs: &[LedgerLeg]) -> Result<Vec<AccountDelta>, AppError> {
+    let mut per_account: BTreeMap<Uuid, (i64, i64)> = BTreeMap::new();
+
+    for leg in legs {
+        let entry = per_account.entry(leg.account_id).or_insert((0, 0));
+        match leg.direction {
+            EntryDirection::Credit => {
+                entry.0 = entry
+                    .0
+                    .checked_add(leg.amount)
+                    .ok_or_else(|| AppError::Validation("Account credit delta overflow".into()))?;
+            }
+            EntryDirection::Debit => {
+                entry.1 = entry
+                    .1
+                    .checked_add(leg.amount)
+                    .ok_or_else(|| AppError::Validation("Account debit delta overflow".into()))?;
+            }
+        }
+    }
+
+    Ok(per_account
+        .into_iter()
+        .map(|(account_id, (credit_delta, debit_delta))| AccountDelta {
+            account_id,
+            credit_delta,
+            debit_delta,
+        })
+        .collect())
+}
+
 pub fn validate_balanced(legs: &[LedgerLeg]) -> Result<(), AppError> {
     if legs.len() < 2 {
         return Err(AppError::Validation(
@@ -209,23 +280,54 @@ async fn ensure_account(
         .await
 }
 
-async fn insert_legs(
+#[derive(Clone, Copy)]
+enum EntryAttribution {
+    Payment(Uuid),
+    Payout(Uuid),
+}
+
+async fn lock_accounts_sorted(
     tx: &mut Transaction<'_, Postgres>,
-    payment_id: Uuid,
+    deltas: &[AccountDelta],
+) -> Result<Vec<(Uuid, i64)>, sqlx::Error> {
+    let ids: Vec<Uuid> = deltas.iter().map(|d| d.account_id).collect();
+    sqlx::query_as(
+        r#"
+        SELECT id, balance
+        FROM accounts
+        WHERE id = ANY($1)
+        ORDER BY id ASC
+        FOR UPDATE
+        "#,
+    )
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await
+}
+
+async fn write_legs_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    attribution: EntryAttribution,
     legs: &[LedgerLeg],
+    deltas: &[AccountDelta],
 ) -> Result<Uuid, AppError> {
-    validate_balanced(legs)?;
+    let (payment_id, payout_id) = match attribution {
+        EntryAttribution::Payment(id) => (Some(id), None),
+        EntryAttribution::Payout(id) => (None, Some(id)),
+    };
+
     let transaction_id = Uuid::new_v4();
 
     for leg in legs {
         sqlx::query(
             r#"
-            INSERT INTO ledger_entries (transaction_id, payment_id, account_id, direction, amount)
-            VALUES ($1, $2, $3, $4, $5)
+            INSERT INTO ledger_entries (transaction_id, payment_id, payout_id, account_id, direction, amount)
+            VALUES ($1, $2, $3, $4, $5, $6)
             "#,
         )
         .bind(transaction_id)
         .bind(payment_id)
+        .bind(payout_id)
         .bind(leg.account_id)
         .bind(leg.direction)
         .bind(leg.amount)
@@ -233,7 +335,38 @@ async fn insert_legs(
         .await?;
     }
 
+    for delta in deltas {
+        let net_delta = delta.credit_delta - delta.debit_delta;
+        sqlx::query(
+            r#"
+            UPDATE accounts
+            SET
+                total_credits = total_credits + $2,
+                total_debits  = total_debits + $3,
+                balance       = balance + $4
+            WHERE id = $1
+            "#,
+        )
+        .bind(delta.account_id)
+        .bind(delta.credit_delta)
+        .bind(delta.debit_delta)
+        .bind(net_delta)
+        .execute(&mut **tx)
+        .await?;
+    }
+
     Ok(transaction_id)
+}
+
+async fn insert_legs(
+    tx: &mut Transaction<'_, Postgres>,
+    attribution: EntryAttribution,
+    legs: &[LedgerLeg],
+) -> Result<Uuid, AppError> {
+    validate_balanced(legs)?;
+    let deltas = aggregate_sorted_account_deltas(legs)?;
+    lock_accounts_sorted(tx, &deltas).await?;
+    write_legs_locked(tx, attribution, legs, &deltas).await
 }
 
 pub async fn post_capture_entries(
@@ -259,7 +392,7 @@ pub async fn post_capture_entries(
     };
 
     let legs = build_capture_legs(clearing_id, merchant_id, fee_id, capture_amount, fee_bps)?;
-    insert_legs(tx, payment.id, &legs).await
+    insert_legs(tx, EntryAttribution::Payment(payment.id), &legs).await
 }
 
 pub async fn post_partial_refund_entries(
@@ -308,7 +441,68 @@ pub async fn post_partial_refund_entries(
         remaining_fee,
         refund_amount,
     )?;
-    insert_legs(tx, payment.id, &legs).await
+    insert_legs(tx, EntryAttribution::Payment(payment.id), &legs).await
+}
+
+pub async fn create_payout(
+    tx: &mut Transaction<'_, Postgres>,
+    merchant_id: Uuid,
+    amount: i64,
+    currency: &str,
+    destination: &str,
+) -> Result<Payout, AppError> {
+    let merchant_acct_id =
+        ensure_account(tx, &merchant_account_name(merchant_id, currency), currency).await?;
+    let payout_acct_id = ensure_account(tx, &bank_payout_account_name(currency), currency).await?;
+
+    let legs = build_payout_legs(merchant_acct_id, payout_acct_id, amount)?;
+    let deltas = aggregate_sorted_account_deltas(&legs)?;
+    let locked_balances = lock_accounts_sorted(tx, &deltas).await?;
+
+    let available = locked_balances
+        .iter()
+        .find(|(id, _)| *id == merchant_acct_id)
+        .map(|(_, bal)| *bal)
+        .unwrap_or(0);
+    if available < amount {
+        return Err(AppError::Unprocessable(format!(
+            "Insufficient merchant balance: available={available}, requested={amount}"
+        )));
+    }
+
+    let payout: Payout = sqlx::query_as(
+        r#"
+        INSERT INTO payouts (merchant_id, amount, currency, status, destination)
+        VALUES ($1, $2, $3, 'PAID', $4)
+        RETURNING id, merchant_id, amount, TRIM(currency) AS currency, status, destination, created_at
+        "#,
+    )
+    .bind(merchant_id)
+    .bind(amount)
+    .bind(currency)
+    .bind(destination)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    write_legs_locked(tx, EntryAttribution::Payout(payout.id), &legs, &deltas).await?;
+    Ok(payout)
+}
+
+pub async fn fetch_merchant_payouts(
+    pool: &PgPool,
+    merchant_id: Uuid,
+) -> Result<Vec<Payout>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        SELECT id, merchant_id, amount, TRIM(currency) AS currency, status, destination, created_at
+        FROM payouts
+        WHERE merchant_id = $1
+        ORDER BY created_at DESC, id DESC
+        "#,
+    )
+    .bind(merchant_id)
+    .fetch_all(pool)
+    .await
 }
 
 pub async fn fetch_entries_by_payment(
@@ -317,7 +511,7 @@ pub async fn fetch_entries_by_payment(
 ) -> Result<Vec<LedgerEntry>, sqlx::Error> {
     sqlx::query_as(
         r#"
-        SELECT id, transaction_id, payment_id, account_id, direction, amount, created_at
+        SELECT id, transaction_id, payment_id, payout_id, account_id, direction, amount, created_at
         FROM ledger_entries
         WHERE payment_id = $1
         ORDER BY created_at ASC, id ASC
@@ -335,16 +529,14 @@ pub async fn fetch_account_balance(
     sqlx::query_as(
         r#"
         SELECT
-            a.id AS account_id,
-            a.name,
-            TRIM(a.currency) AS currency,
-            COALESCE(SUM(CASE WHEN l.direction = 'CREDIT' THEN l.amount ELSE 0 END), 0)::BIGINT AS total_credits,
-            COALESCE(SUM(CASE WHEN l.direction = 'DEBIT' THEN l.amount ELSE 0 END), 0)::BIGINT AS total_debits,
-            COALESCE(SUM(CASE WHEN l.direction = 'CREDIT' THEN l.amount ELSE -l.amount END), 0)::BIGINT AS balance
-        FROM accounts a
-        LEFT JOIN ledger_entries l ON l.account_id = a.id
-        WHERE a.id = $1
-        GROUP BY a.id, a.name, a.currency
+            id AS account_id,
+            name,
+            TRIM(currency) AS currency,
+            total_credits,
+            total_debits,
+            balance
+        FROM accounts
+        WHERE id = $1
         "#,
     )
     .bind(account_id)
@@ -360,17 +552,15 @@ pub async fn fetch_merchant_balances(
     sqlx::query_as(
         r#"
         SELECT
-            a.id AS account_id,
-            a.name,
-            TRIM(a.currency) AS currency,
-            COALESCE(SUM(CASE WHEN l.direction = 'CREDIT' THEN l.amount ELSE 0 END), 0)::BIGINT AS total_credits,
-            COALESCE(SUM(CASE WHEN l.direction = 'DEBIT' THEN l.amount ELSE 0 END), 0)::BIGINT AS total_debits,
-            COALESCE(SUM(CASE WHEN l.direction = 'CREDIT' THEN l.amount ELSE -l.amount END), 0)::BIGINT AS balance
-        FROM accounts a
-        LEFT JOIN ledger_entries l ON l.account_id = a.id
-        WHERE a.name LIKE $1
-        GROUP BY a.id, a.name, a.currency
-        ORDER BY a.name ASC
+            id AS account_id,
+            name,
+            TRIM(currency) AS currency,
+            total_credits,
+            total_debits,
+            balance
+        FROM accounts
+        WHERE name LIKE $1
+        ORDER BY name ASC
         "#,
     )
     .bind(prefix)
@@ -506,5 +696,63 @@ mod tests {
             validate_balanced(&zero_entry),
             Err(AppError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn builds_balanced_payout_legs() {
+        let merchant = Uuid::new_v4();
+        let bank_payout = Uuid::new_v4();
+        let legs = build_payout_legs(merchant, bank_payout, 5_000).unwrap();
+
+        assert_eq!(legs.len(), 2);
+        assert_eq!(legs[0].account_id, merchant);
+        assert_eq!(legs[0].direction, EntryDirection::Debit);
+        assert_eq!(legs[0].amount, 5_000);
+        assert_eq!(legs[1].account_id, bank_payout);
+        assert_eq!(legs[1].direction, EntryDirection::Credit);
+        assert_eq!(legs[1].amount, 5_000);
+    }
+
+    #[test]
+    fn aggregates_account_deltas_in_deterministic_uuid_order() {
+        let id_high = Uuid::parse_str("ffffffff-0000-0000-0000-000000000001").unwrap();
+        let id_low = Uuid::parse_str("00000001-0000-0000-0000-000000000001").unwrap();
+
+        let legs = vec![
+            LedgerLeg {
+                account_id: id_high,
+                direction: EntryDirection::Debit,
+                amount: 300,
+            },
+            LedgerLeg {
+                account_id: id_low,
+                direction: EntryDirection::Credit,
+                amount: 200,
+            },
+            LedgerLeg {
+                account_id: id_low,
+                direction: EntryDirection::Credit,
+                amount: 100,
+            },
+        ];
+
+        let deltas = aggregate_sorted_account_deltas(&legs).unwrap();
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(
+            deltas[0],
+            AccountDelta {
+                account_id: id_low,
+                credit_delta: 300,
+                debit_delta: 0,
+            }
+        );
+        assert_eq!(
+            deltas[1],
+            AccountDelta {
+                account_id: id_high,
+                credit_delta: 0,
+                debit_delta: 300,
+            }
+        );
     }
 }

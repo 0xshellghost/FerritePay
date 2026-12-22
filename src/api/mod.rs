@@ -13,24 +13,47 @@ use crate::{
     db::{self, idempotency::ClaimResult},
     domain::{
         AccountBalance, AmountActionRequest, AppError, CaptureRecord, CreatePaymentRequest,
-        LedgerEntry, MerchantWebhookInfo, OutboxEvent, Payment, PaymentStatus, RefundRecord,
-        UpsertWebhookRequest,
+        CreatePayoutRequest, LedgerEntry, MerchantWebhookInfo, OutboxEvent, Payment, PaymentStatus,
+        Payout, RefundRecord, UpsertWebhookRequest,
     },
     middleware::{AuthPrincipal, ensure_merchant_access},
     providers::BankOutcome,
 };
 
+fn normalize_currency(raw: &str) -> Result<String, AppError> {
+    let currency = raw.trim().to_ascii_uppercase();
+    if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(AppError::Validation(
+            "currency must be a 3-letter ISO code".into(),
+        ));
+    }
+    Ok(currency)
+}
+
 fn validate_and_normalize_request(
     mut payload: CreatePaymentRequest,
 ) -> Result<CreatePaymentRequest, AppError> {
-    payload.currency = payload.currency.trim().to_ascii_uppercase();
+    payload.currency = normalize_currency(&payload.currency)?;
 
     if payload.amount <= 0 {
         return Err(AppError::Validation("amount must be greater than 0".into()));
     }
-    if payload.currency.len() != 3 || !payload.currency.bytes().all(|b| b.is_ascii_alphabetic()) {
+
+    Ok(payload)
+}
+
+fn validate_payout_request(
+    mut payload: CreatePayoutRequest,
+) -> Result<CreatePayoutRequest, AppError> {
+    payload.currency = normalize_currency(&payload.currency)?;
+    payload.destination = payload.destination.trim().to_string();
+
+    if payload.amount <= 0 {
+        return Err(AppError::Validation("amount must be greater than 0".into()));
+    }
+    if payload.destination.is_empty() || payload.destination.len() > 256 {
         return Err(AppError::Validation(
-            "currency must be a 3-letter ISO code".into(),
+            "destination must be between 1 and 256 characters".into(),
         ));
     }
 
@@ -633,6 +656,69 @@ pub async fn get_merchant_balances(
     Ok(Json(balances))
 }
 
+pub async fn create_merchant_payout(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
+    headers: HeaderMap,
+    Path(merchant_id): Path<Uuid>,
+    Json(payload): Json<CreatePayoutRequest>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let idempotency_key = extract_optional_idempotency_key(&headers)
+        .ok_or_else(|| AppError::MissingHeader("Idempotency-Key".into()))?;
+    let payload = validate_payout_request(payload)?;
+    ensure_merchant_access(principal.as_deref(), merchant_id)?;
+
+    let scoped_key = format!("payout:{idempotency_key}");
+    let request_hash = hash_bytes(&serde_json::to_vec(&payload)?);
+
+    let mut tx = state.pool.begin().await?;
+    if let ClaimResult::Existing(existing) =
+        db::idempotency::claim_key(&mut tx, merchant_id, &scoped_key, &request_hash).await?
+    {
+        return replay_idempotency_record(
+            tx,
+            merchant_id,
+            &scoped_key,
+            &request_hash,
+            existing,
+            StatusCode::CREATED,
+        )
+        .await;
+    }
+
+    let payout = db::ledger::create_payout(
+        &mut tx,
+        merchant_id,
+        payload.amount,
+        &payload.currency,
+        &payload.destination,
+    )
+    .await?;
+
+    let response_json = serde_json::to_value(&payout)?;
+    db::idempotency::save_response(
+        &mut *tx,
+        merchant_id,
+        &scoped_key,
+        StatusCode::CREATED.as_u16() as i16,
+        &response_json,
+    )
+    .await?;
+
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(response_json)))
+}
+
+pub async fn list_merchant_payouts(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
+    Path(merchant_id): Path<Uuid>,
+) -> Result<Json<Vec<Payout>>, AppError> {
+    ensure_merchant_access(principal.as_deref(), merchant_id)?;
+    let payouts = db::ledger::fetch_merchant_payouts(&state.pool, merchant_id).await?;
+    Ok(Json(payouts))
+}
+
 fn validate_webhook_request(req: UpsertWebhookRequest) -> Result<UpsertWebhookRequest, AppError> {
     let url = req.webhook_url.trim().to_string();
     let secret = req.secret.trim().to_string();
@@ -788,6 +874,35 @@ mod tests {
             validate_webhook_request(UpsertWebhookRequest {
                 webhook_url: "https://example.com/hook".into(),
                 secret: "   ".into(),
+            }),
+            Err(AppError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn validates_and_normalizes_payout_request() {
+        let valid = validate_payout_request(CreatePayoutRequest {
+            amount: 5_000,
+            currency: " usd ".into(),
+            destination: " acct_12345 ".into(),
+        })
+        .unwrap();
+        assert_eq!(valid.currency, "USD");
+        assert_eq!(valid.destination, "acct_12345");
+
+        assert!(matches!(
+            validate_payout_request(CreatePayoutRequest {
+                amount: 0,
+                currency: "USD".into(),
+                destination: "acct_12345".into(),
+            }),
+            Err(AppError::Validation(_))
+        ));
+        assert!(matches!(
+            validate_payout_request(CreatePayoutRequest {
+                amount: 500,
+                currency: "USD".into(),
+                destination: "   ".into(),
             }),
             Err(AppError::Validation(_))
         ));

@@ -45,6 +45,10 @@ pub fn build_router(state: AppState) -> Router {
             get(api::get_merchant_balances),
         )
         .route(
+            "/v1/merchants/{merchant_id}/payouts",
+            get(api::list_merchant_payouts).post(api::create_merchant_payout),
+        )
+        .route(
             "/v1/merchants/{merchant_id}/webhook",
             put(api::upsert_merchant_webhook),
         )

@@ -9,7 +9,7 @@ use paymentgateway::{
     AppState, build_router,
     domain::{
         AccountBalance, CaptureRecord, LedgerEntry, OutboxEvent, OutboxStatus, Payment,
-        PaymentStatus, RefundRecord,
+        PaymentStatus, Payout, PayoutStatus, RefundRecord,
     },
     middleware::AuthConfig,
     providers::{CircuitBreakerConfig, MockBankClient},
@@ -204,6 +204,51 @@ async fn capture_and_refund_reject_invalid_json_or_non_positive_amount() {
             .unwrap();
         assert_eq!(zero_amt.status(), StatusCode::BAD_REQUEST);
     }
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn payout_requires_idempotency_key_and_valid_payload() {
+    let m1 = Uuid::new_v4();
+    let m2 = Uuid::new_v4();
+    let auth = AuthConfig::parse(&format!("sk_m1:{m1}"));
+    let (base_url, handle) = spawn_app(build_router(lazy_state(
+        auth,
+        "http://127.0.0.1:4000".into(),
+    )))
+    .await;
+
+    let client = reqwest::Client::new();
+
+    let missing_key = client
+        .post(format!("{base_url}/v1/merchants/{m1}/payouts"))
+        .header("Authorization", "Bearer sk_m1")
+        .json(&json!({ "amount": 1000, "currency": "USD", "destination": "acct_123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_key.status(), StatusCode::BAD_REQUEST);
+
+    let bad_amount = client
+        .post(format!("{base_url}/v1/merchants/{m1}/payouts"))
+        .header("Authorization", "Bearer sk_m1")
+        .header("Idempotency-Key", "pay-1")
+        .json(&json!({ "amount": 0, "currency": "USD", "destination": "acct_123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_amount.status(), StatusCode::BAD_REQUEST);
+
+    let forbidden = client
+        .post(format!("{base_url}/v1/merchants/{m2}/payouts"))
+        .header("Authorization", "Bearer sk_m1")
+        .header("Idempotency-Key", "pay-2")
+        .json(&json!({ "amount": 1000, "currency": "USD", "destination": "acct_123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 
     handle.abort();
 }
@@ -471,6 +516,59 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
     assert_eq!(voided_resp.status(), StatusCode::OK);
     let voided: Payment = voided_resp.json().await.unwrap();
     assert_eq!(voided.status, PaymentStatus::Voided);
+
+    // 8. Capture proceeds into a merchant payout and prevent overdrafts
+    let settled_for_payout: Payment = client
+        .post(format!("{gw_url}/v1/payments"))
+        .header("Idempotency-Key", format!("pay-out-{}", Uuid::new_v4()))
+        .json(&json!({ "merchant_id": merchant_id, "amount": 4_000, "currency": "USD" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let cap_for_payout = client
+        .post(format!(
+            "{gw_url}/v1/payments/{}/capture",
+            settled_for_payout.id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap_for_payout.status(), StatusCode::OK);
+
+    let payout_resp = client
+        .post(format!("{gw_url}/v1/merchants/{merchant_id}/payouts"))
+        .header("Idempotency-Key", format!("wd-{}", Uuid::new_v4()))
+        .json(&json!({ "amount": 3_920, "currency": "USD", "destination": "bank_acct_demo" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(payout_resp.status(), StatusCode::CREATED);
+    let payout: Payout = payout_resp.json().await.unwrap();
+    assert_eq!(payout.status, PayoutStatus::Paid);
+    assert_eq!(payout.amount, 3_920);
+
+    let listed_payouts: Vec<Payout> = client
+        .get(format!("{gw_url}/v1/merchants/{merchant_id}/payouts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed_payouts.len(), 1);
+
+    let overdraft = client
+        .post(format!("{gw_url}/v1/merchants/{merchant_id}/payouts"))
+        .header("Idempotency-Key", format!("wd-over-{}", Uuid::new_v4()))
+        .json(&json!({ "amount": 1, "currency": "USD", "destination": "bank_acct_demo" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overdraft.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     gw_handle.abort();
     bank_handle.abort();

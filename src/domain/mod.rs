@@ -43,6 +43,14 @@ pub enum OutboxStatus {
     DeadLetter,
 }
 
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone, Copy, sqlx::Type)]
+#[sqlx(type_name = "payout_status", rename_all = "SCREAMING_SNAKE_CASE")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PayoutStatus {
+    Paid,
+    Failed,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreatePaymentRequest {
     pub merchant_id: Uuid,
@@ -99,7 +107,8 @@ pub struct RefundRecord {
 pub struct LedgerEntry {
     pub id: Uuid,
     pub transaction_id: Uuid,
-    pub payment_id: Uuid,
+    pub payment_id: Option<Uuid>,
+    pub payout_id: Option<Uuid>,
     pub account_id: Uuid,
     pub direction: EntryDirection,
     pub amount: i64,
@@ -114,6 +123,24 @@ pub struct AccountBalance {
     pub total_credits: i64,
     pub total_debits: i64,
     pub balance: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreatePayoutRequest {
+    pub amount: i64,
+    pub currency: String,
+    pub destination: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct Payout {
+    pub id: Uuid,
+    pub merchant_id: Uuid,
+    pub amount: i64,
+    pub currency: String,
+    pub status: PayoutStatus,
+    pub destination: String,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
