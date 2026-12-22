@@ -56,8 +56,8 @@ jobs:
       - name: Run unit & router tests
         run: cargo test --all-targets
 
-      - name: Run live PostgreSQL end-to-end tests
+      - name: Run live PostgreSQL end-to-end & stress tests
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/paymentgateway
           REDIS_URL: redis://localhost:6379
-        run: cargo test --test gateway_tests -- --ignored --test-threads=1
+        run: cargo test --test gateway_tests --test stress_tests -- --ignored --test-threads=1

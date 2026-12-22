@@ -8,6 +8,11 @@ services:
       POSTGRES_DB: paymentgateway
     ports:
       - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     volumes:
       - pgdata:/var/lib/postgresql/data
 
@@ -16,6 +21,40 @@ services:
     container_name: paymentgateway_redis
     ports:
       - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mock_bank:
+    build: .
+    container_name: paymentgateway_mock_bank
+    profiles: ["full"]
+    command: ["mock_bank"]
+    ports:
+      - "4000:4000"
+
+  gateway:
+    build: .
+    container_name: paymentgateway_app
+    profiles: ["full"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mock_bank:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/paymentgateway
+      REDIS_URL: redis://redis:6379
+      MOCK_BANK_URL: http://mock_bank:4000
+      BANK_WEBHOOK_SECRET: ${BANK_WEBHOOK_SECRET:-whsec_bank_dev}
+      PLATFORM_FEE_BPS: ${PLATFORM_FEE_BPS:-200}
+      PORT: 3000
+    ports:
+      - "3000:3000"
 
 volumes:
   pgdata:
