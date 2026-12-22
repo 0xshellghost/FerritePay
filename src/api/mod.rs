@@ -15,8 +15,8 @@ use crate::{
     domain::{
         AccountBalance, AmountActionRequest, ApiKeySummary, AppError, AuditLogRecord,
         CaptureRecord, CreateApiKeyRequest, CreateApiKeyResponse, CreatePaymentRequest,
-        CreatePayoutRequest, LedgerEntry, MerchantWebhookInfo, OutboxEvent, Payment, PaymentStatus,
-        Payout, RefundRecord, UpsertWebhookRequest,
+        CreatePayoutRequest, LedgerEntry, MerchantWebhookInfo, OutboxEvent, OutboxStatus, Payment,
+        PaymentStatus, PaymentsPage, Payout, RefundRecord, UpsertWebhookRequest,
     },
     middleware::{AuthPrincipal, actor_key_id, ensure_admin_access, ensure_merchant_access},
     providers::{BankOutcome, BankResponse, BankStatusLookup},
@@ -898,6 +898,84 @@ pub async fn list_audit_logs(
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let logs = db::auth::fetch_audit_logs(&state.pool, limit).await?;
     Ok(Json(logs))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListPaymentsQuery {
+    pub merchant_id: Option<Uuid>,
+    pub status: Option<PaymentStatus>,
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+}
+
+pub async fn list_payments(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
+    Query(query): Query<ListPaymentsQuery>,
+) -> Result<Json<PaymentsPage>, AppError> {
+    let merchant_filter = match (
+        principal.as_ref().and_then(|p| p.merchant_id),
+        query.merchant_id,
+    ) {
+        (Some(allowed), Some(requested)) if allowed != requested => {
+            return Err(AppError::Forbidden(
+                "API key does not have access to this merchant".into(),
+            ));
+        }
+        (Some(allowed), _) => Some(allowed),
+        (None, requested) => requested,
+    };
+
+    let cursor = match query.cursor.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(db::payments::decode_payment_cursor(raw)?),
+        _ => None,
+    };
+    let limit = query.limit.unwrap_or(25).clamp(1, 100);
+    let (items, next_cursor) = db::payments::list_payments_cursor(
+        &state.pool,
+        merchant_filter,
+        query.status,
+        cursor,
+        limit,
+    )
+    .await?;
+
+    Ok(Json(PaymentsPage { items, next_cursor }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListOutboxQuery {
+    pub status: Option<OutboxStatus>,
+    pub limit: Option<i64>,
+}
+
+pub async fn list_outbox_events(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
+    Query(query): Query<ListOutboxQuery>,
+) -> Result<Json<Vec<OutboxEvent>>, AppError> {
+    ensure_admin_access(principal.as_deref())?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let events = db::outbox::list_events(&state.pool, query.status, limit).await?;
+    Ok(Json(events))
+}
+
+pub async fn replay_outbox_event(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
+    Path(event_id): Path<Uuid>,
+) -> Result<Json<OutboxEvent>, AppError> {
+    ensure_admin_access(principal.as_deref())?;
+    let replayed = db::outbox::replay_dead_letter_event(&state.pool, event_id).await?;
+    let _ = db::auth::insert_audit_log(
+        &state.pool,
+        &actor_key_id(principal.as_deref()),
+        "outbox.replayed",
+        Some(replayed.id),
+        json!({ "payment_id": replayed.payment_id, "event_type": replayed.event_type }),
+    )
+    .await;
+    Ok(Json(replayed))
 }
 
 #[cfg(test)]

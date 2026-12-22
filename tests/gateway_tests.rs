@@ -9,7 +9,7 @@ use paymentgateway::{
     AppState, build_router,
     domain::{
         AccountBalance, CaptureRecord, LedgerEntry, OutboxEvent, OutboxStatus, Payment,
-        PaymentStatus, Payout, PayoutStatus, RefundRecord,
+        PaymentStatus, PaymentsPage, Payout, PayoutStatus, RefundRecord,
     },
     middleware::AuthConfig,
     providers::{AcquirerRouter, CircuitBreakerConfig, MockBankClient},
@@ -366,6 +366,57 @@ async fn api_key_and_audit_endpoints_enforce_rbac_and_validation() {
         .await
         .unwrap();
     assert_eq!(empty_name.status(), StatusCode::BAD_REQUEST);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn payments_cursor_and_outbox_operator_rbac_and_validation() {
+    let m1 = Uuid::new_v4();
+    let m2 = Uuid::new_v4();
+    let auth = AuthConfig::parse(&format!("sk_admin, sk_m1:{m1}"));
+    let (base_url, handle) = spawn_app(build_router(lazy_state(
+        auth,
+        "http://127.0.0.1:4000".into(),
+    )))
+    .await;
+
+    let client = reqwest::Client::new();
+
+    // Scoped key cannot filter payments for another merchant -> 403 Forbidden
+    let other_merchant = client
+        .get(format!("{base_url}/v1/payments?merchant_id={m2}"))
+        .header("Authorization", "Bearer sk_m1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_merchant.status(), StatusCode::FORBIDDEN);
+
+    // Malformed cursor -> 400 Bad Request before hitting DB
+    let bad_cursor = client
+        .get(format!("{base_url}/v1/payments?cursor=bad_cursor"))
+        .header("Authorization", "Bearer sk_admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cursor.status(), StatusCode::BAD_REQUEST);
+
+    // Scoped key cannot inspect or replay dead-letter outbox -> 403 Forbidden
+    let outbox_denied = client
+        .get(format!("{base_url}/v1/outbox?status=DEAD_LETTER"))
+        .header("Authorization", "Bearer sk_m1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(outbox_denied.status(), StatusCode::FORBIDDEN);
+
+    let replay_denied = client
+        .post(format!("{base_url}/v1/outbox/{}/replay", Uuid::new_v4()))
+        .header("Authorization", "Bearer sk_m1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_denied.status(), StatusCode::FORBIDDEN);
 
     handle.abort();
 }
@@ -888,6 +939,49 @@ async fn e2e_reconciliation_and_outbox_delivery_and_dead_letter() {
             .contains("500")
     );
     assert!(fail_hits.load(Ordering::SeqCst) >= 2);
+
+    // 6. Operator can inspect and replay dead-letter events and cursor-paginate payments
+    let dl_list: Vec<OutboxEvent> = client
+        .get(format!("{gw_url}/v1/outbox?status=DEAD_LETTER&limit=50"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(dl_list.iter().any(|e| e.id == dead_events[0].id));
+
+    let replayed_ev: OutboxEvent = client
+        .post(format!("{gw_url}/v1/outbox/{}/replay", dead_events[0].id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replayed_ev.status, OutboxStatus::Pending);
+    assert_eq!(replayed_ev.retry_count, 0);
+
+    let page1: PaymentsPage = client
+        .get(format!("{gw_url}/v1/payments?limit=1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page1.items.len(), 1);
+    let next_cursor = page1.next_cursor.expect("expected next_cursor for page 1");
+    let page2: PaymentsPage = client
+        .get(format!("{gw_url}/v1/payments?limit=1&cursor={next_cursor}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page2.items.len(), 1);
+    assert_ne!(page1.items[0].id, page2.items[0].id);
 
     gw_handle.abort();
     mock_handle.abort();

@@ -3,7 +3,7 @@ use serde_json::Value;
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
-use crate::domain::{MerchantWebhookInfo, OutboxEvent};
+use crate::domain::{AppError, MerchantWebhookInfo, OutboxEvent, OutboxStatus};
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct MerchantWebhookConfig {
@@ -214,4 +214,65 @@ pub async fn mark_dead_letter(
     .await?;
 
     Ok(())
+}
+
+pub async fn list_events(
+    pool: &PgPool,
+    status: Option<OutboxStatus>,
+    limit: i64,
+) -> Result<Vec<OutboxEvent>, sqlx::Error> {
+    sqlx::query_as(
+        r#"
+        SELECT id, payment_id, event_type, payload, status, retry_count,
+               next_retry_at, processing_started_at, last_error, delivered_at, created_at
+        FROM outbox_events
+        WHERE ($1::outbox_status IS NULL OR status = $1)
+        ORDER BY created_at DESC, id DESC
+        LIMIT $2
+        "#,
+    )
+    .bind(status)
+    .bind(limit.clamp(1, 100))
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn replay_dead_letter_event(
+    pool: &PgPool,
+    event_id: Uuid,
+) -> Result<OutboxEvent, AppError> {
+    if let Some(updated) = sqlx::query_as::<_, OutboxEvent>(
+        r#"
+        UPDATE outbox_events
+        SET status = 'PENDING',
+            retry_count = 0,
+            next_retry_at = NOW(),
+            processing_started_at = NULL,
+            last_error = NULL
+        WHERE id = $1 AND status = 'DEAD_LETTER'
+        RETURNING id, payment_id, event_type, payload, status, retry_count,
+                  next_retry_at, processing_started_at, last_error, delivered_at, created_at
+        "#,
+    )
+    .bind(event_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(updated);
+    }
+
+    let existing: Option<OutboxStatus> =
+        sqlx::query_scalar("SELECT status FROM outbox_events WHERE id = $1")
+            .bind(event_id)
+            .fetch_optional(pool)
+            .await?;
+
+    match existing {
+        None => Err(AppError::NotFound(format!(
+            "Outbox event {event_id} not found"
+        ))),
+        Some(status) => Err(AppError::Conflict(format!(
+            "Only DEAD_LETTER outbox events can be replayed (current status: {status:?})"
+        ))),
+    }
 }

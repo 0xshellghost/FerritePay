@@ -619,3 +619,93 @@ where
         ))),
     }
 }
+
+pub fn encode_payment_cursor(created_at: DateTime<Utc>, id: Uuid) -> String {
+    format!("{}:{}", created_at.timestamp_micros(), id)
+}
+
+pub fn decode_payment_cursor(raw: &str) -> Result<(DateTime<Utc>, Uuid), AppError> {
+    let (ts_str, id_str) = raw
+        .trim()
+        .split_once(':')
+        .ok_or_else(|| AppError::Validation("Malformed pagination cursor".into()))?;
+    let micros: i64 = ts_str
+        .parse()
+        .map_err(|_| AppError::Validation("Malformed cursor timestamp".into()))?;
+    let ts = DateTime::from_timestamp_micros(micros)
+        .ok_or_else(|| AppError::Validation("Out-of-range cursor timestamp".into()))?;
+    let id =
+        Uuid::parse_str(id_str).map_err(|_| AppError::Validation("Malformed cursor ID".into()))?;
+    Ok((ts, id))
+}
+
+pub async fn list_payments_cursor(
+    pool: &PgPool,
+    merchant_id: Option<Uuid>,
+    status: Option<PaymentStatus>,
+    cursor: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> Result<(Vec<Payment>, Option<String>), sqlx::Error> {
+    let clamped_limit = limit.clamp(1, 100);
+    let fetch_limit = clamped_limit + 1;
+    let (cursor_ts, cursor_id) = match cursor {
+        Some((ts, id)) => (Some(ts), Some(id)),
+        None => (None, None),
+    };
+
+    let mut rows: Vec<Payment> = sqlx::query_as(
+        r#"
+        SELECT id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        FROM payments
+        WHERE ($1::UUID IS NULL OR merchant_id = $1)
+          AND ($2::payment_status IS NULL OR status = $2)
+          AND (
+              $3::TIMESTAMPTZ IS NULL
+              OR (created_at, id) < ($3, $4)
+          )
+        ORDER BY created_at DESC, id DESC
+        LIMIT $5
+        "#,
+    )
+    .bind(merchant_id)
+    .bind(status)
+    .bind(cursor_ts)
+    .bind(cursor_id)
+    .bind(fetch_limit)
+    .fetch_all(pool)
+    .await?;
+
+    let next_cursor = if rows.len() > clamped_limit as usize {
+        rows.truncate(clamped_limit as usize);
+        rows.last()
+            .map(|last| encode_payment_cursor(last.created_at, last.id))
+    } else {
+        None
+    };
+
+    Ok((rows, next_cursor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_cursor_and_rejects_malformed_inputs() {
+        let now = DateTime::from_timestamp_micros(1_700_000_123_456).unwrap();
+        let id = Uuid::new_v4();
+        let encoded = encode_payment_cursor(now, id);
+        let (decoded_ts, decoded_id) = decode_payment_cursor(&encoded).unwrap();
+        assert_eq!(decoded_ts, now);
+        assert_eq!(decoded_id, id);
+
+        assert!(matches!(
+            decode_payment_cursor("not-a-cursor"),
+            Err(AppError::Validation(_))
+        ));
+        assert!(matches!(
+            decode_payment_cursor("abc:not-a-uuid"),
+            Err(AppError::Validation(_))
+        ));
+    }
+}

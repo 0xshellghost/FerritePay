@@ -31,7 +31,10 @@ pub struct AppState {
 
 pub fn build_router(state: AppState) -> Router {
     let v1_routes = Router::new()
-        .route("/v1/payments", post(api::create_payment))
+        .route(
+            "/v1/payments",
+            get(api::list_payments).post(api::create_payment),
+        )
         .route("/v1/payments/{id}", get(api::get_payment))
         .route("/v1/payments/{id}/capture", post(api::capture_payment))
         .route("/v1/payments/{id}/refund", post(api::refund_payment))
@@ -40,6 +43,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/payments/{id}/refunds", get(api::get_payment_refunds))
         .route("/v1/payments/{id}/ledger", get(api::get_payment_ledger))
         .route("/v1/payments/{id}/outbox", get(api::get_payment_outbox))
+        .route("/v1/outbox", get(api::list_outbox_events))
+        .route("/v1/outbox/{id}/replay", post(api::replay_outbox_event))
         .route("/v1/accounts/{id}/balance", get(api::get_account_balance))
         .route(
             "/v1/merchants/{merchant_id}/balances",
