@@ -159,7 +159,7 @@ docker compose up -d
 cp .env.example .env
 ```
 
-Migrations in [`migrations/`](migrations) apply automatically when `paymentgateway` starts.
+Migrations in [`migrations/`](migrations) apply automatically when `ferritepay` starts.
 
 ### 3. Run Mock Bank & FerritePay
 
@@ -172,7 +172,7 @@ cargo run --bin mock_bank
 Terminal 2 (FerritePay on `:3000`):
 
 ```bash
-cargo run --bin paymentgateway
+cargo run --bin ferritepay
 ```
 
 Verify Postgres and Redis connectivity:
@@ -287,7 +287,7 @@ curl -s "http://localhost:3000/v1/merchants/$MERCHANT_ID/balances" | jq
 
 - **Hybrid API Key Auth:** Set static keys via `API_KEYS` (e.g., `API_KEYS=sk_m1:11111111-1111-1111-1111-111111111111,sk_admin`) and/or issue revocable DB-backed hashed keys via `POST /v1/api-keys`. Pass `-H "Authorization: Bearer <token>"` or `-H "X-Api-Key: <token>"` (`401` on invalid/missing key, `403` on cross-merchant/non-admin scope); revocation via `DELETE /v1/api-keys/{id}` invalidates Redis lookup caches immediately.
 - **Sliding-Window Rate Limiting:** Redis Lua `ZSET` sliding-window limiter configured via `RATE_LIMIT_MAX_REQUESTS` (default `60`) and `RATE_LIMIT_WINDOW_SECS` (default `60`); responses include `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset`, returning `429` + `Retry-After` when exceeded.
-- **Prometheus, Grafana & W3C Tracing:** Scrape `GET /metrics` for status-class request counters (`paymentgateway_http_requests_total`), millisecond latency histograms (`paymentgateway_http_request_duration_ms`), rate-limit rejections, and payment/payout action totals. Every request propagates or generates W3C `traceparent` headers and logs `trace_id`/`span_id` alongside `X-Request-Id`. Launch Prometheus (`:9090`, alert rules in [`observability/alerts.yml`](observability/alerts.yml)) and Grafana (`:3001`, pre-provisioned dashboard in [`observability/grafana/dashboards/paymentgateway.json`](observability/grafana/dashboards/paymentgateway.json)):
+- **Prometheus, Grafana & W3C Tracing:** Scrape `GET /metrics` for status-class request counters (`ferritepay_http_requests_total`), millisecond latency histograms (`ferritepay_http_request_duration_ms`), rate-limit rejections, and payment/payout action totals. Every request propagates or generates W3C `traceparent` headers and logs `trace_id`/`span_id` alongside `X-Request-Id`. Launch Prometheus (`:9090`, alert rules in [`observability/alerts.yml`](observability/alerts.yml)) and Grafana (`:3001`, pre-provisioned dashboard in [`observability/grafana/dashboards/ferritepay.json`](observability/grafana/dashboards/ferritepay.json)):
 
   ```bash
   docker-compose --profile observability up -d
@@ -295,7 +295,7 @@ curl -s "http://localhost:3000/v1/merchants/$MERCHANT_ID/balances" | jq
 
 ## Load Benchmark Results
 
-Measured locally with `SQLX_OFFLINE=true cargo run --release --offline --example load_bench` (`concurrency=20`, `400` requests/scenario, `paymentgateway_test` PostgreSQL 16 + in-process mock bank, rate limiter disabled):
+Measured locally with `SQLX_OFFLINE=true cargo run --release --offline --example load_bench` (`concurrency=20`, `400` requests/scenario, `ferritepay_test` PostgreSQL 16 + in-process mock bank, rate limiter disabled):
 
 | Scenario | Total | OK | Err | RPS | min ms | p50 ms | p95 ms | p99 ms | max ms |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -307,7 +307,7 @@ Measured locally with `SQLX_OFFLINE=true cargo run --release --offline --example
 
 ## Running Tests & CI
 
-All database queries use compile-time checked `sqlx::query*!` macros backed by offline query metadata in [`.sqlx/`](.sqlx) (`SQLX_OFFLINE=true`). Live PostgreSQL tests run against an isolated `paymentgateway_test` database (auto-created and truncated between runs when the DB name ends in `_test`) so they never pollute the local dev database.
+All database queries use compile-time checked `sqlx::query*!` macros backed by offline query metadata in [`.sqlx/`](.sqlx) (`SQLX_OFFLINE=true`). Live PostgreSQL tests run against an isolated `ferritepay_test` database (auto-created and truncated between runs when the DB name ends in `_test`) so they never pollute the local dev database.
 
 ```bash
 # Unit, middleware, router & concurrent burst chaos tests (no external services required)
@@ -316,8 +316,8 @@ SQLX_OFFLINE=true cargo test --all-targets
 # Live PostgreSQL end-to-end & concurrency stress tests (requires docker-compose up -d)
 SQLX_OFFLINE=true cargo test --test gateway_tests --test stress_tests -- --ignored --test-threads=1
 
-# Reproducible release load benchmark (uses paymentgateway_test by default, or BENCH_URL=...)
+# Reproducible release load benchmark (uses ferritepay_test by default, or BENCH_URL=...)
 SQLX_OFFLINE=true cargo run --release --example load_bench
 ```
 
-GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) automatically spins up `postgres:16-alpine` and `redis:7-alpine` on pushes/PRs to `main` and runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` (`SQLX_OFFLINE=true`), and the live PostgreSQL integration and stress tests against `paymentgateway_test`.
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) automatically spins up `postgres:16-alpine` and `redis:7-alpine` on pushes/PRs to `main` and runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets` (`SQLX_OFFLINE=true`), and the live PostgreSQL integration and stress tests against `ferritepay_test`.

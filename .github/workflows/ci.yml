@@ -20,7 +20,7 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: paymentgateway
+          POSTGRES_DB: ferritepay
         ports:
           - 5432:5432
         options: >-
@@ -59,7 +59,7 @@ jobs:
 
       - name: Run live PostgreSQL end-to-end & stress tests
         env:
-          DATABASE_URL: postgres://postgres:postgres@localhost:5432/paymentgateway
-          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/paymentgateway_test
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/ferritepay
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/ferritepay_test
           REDIS_URL: redis://localhost:6379
         run: cargo test --test gateway_tests --test stress_tests -- --ignored --test-threads=1

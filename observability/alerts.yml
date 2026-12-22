@@ -1,8 +1,8 @@
 groups:
-  - name: paymentgateway.rules
+  - name: ferritepay.rules
     rules:
       - alert: FerritePayDown
-        expr: up{job=~"paymentgateway-.*"} == 0
+        expr: up{job=~"ferritepay-.*"} == 0
         for: 1m
         labels:
           severity: critical
@@ -12,9 +12,9 @@ groups:
 
       - alert: FerritePayHigh5xxRate
         expr: |
-          sum(rate(paymentgateway_http_requests_total{status="5xx"}[2m]))
+          sum(rate(ferritepay_http_requests_total{status="5xx"}[2m]))
           /
-          clamp_min(sum(rate(paymentgateway_http_requests_total[2m])), 0.001) > 0.05
+          clamp_min(sum(rate(ferritepay_http_requests_total[2m])), 0.001) > 0.05
         for: 2m
         labels:
           severity: critical
@@ -26,7 +26,7 @@ groups:
         expr: |
           histogram_quantile(
             0.99,
-            sum(rate(paymentgateway_http_request_duration_ms_bucket[2m])) by (le)
+            sum(rate(ferritepay_http_request_duration_ms_bucket[2m])) by (le)
           ) > 500
         for: 2m
         labels:
@@ -36,7 +36,7 @@ groups:
           description: "Estimated p99 HTTP latency has stayed above 500ms for 2 minutes."
 
       - alert: FerritePayRateLimitSpike
-        expr: rate(paymentgateway_rate_limit_exceeded_total[2m]) > 5
+        expr: rate(ferritepay_rate_limit_exceeded_total[2m]) > 5
         for: 1m
         labels:
           severity: warning

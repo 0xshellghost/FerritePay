@@ -1,4 +1,4 @@
-use paymentgateway::{
+use ferritepay::{
     AppState, build_router, db,
     metrics::MetricsRegistry,
     middleware::AuthConfig,

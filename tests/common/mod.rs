@@ -9,11 +9,11 @@ fn derive_test_db_url() -> String {
     }
 
     let base = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/paymentgateway".into());
+        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/ferritepay".into());
     if let Some((prefix, _db)) = base.rsplit_once('/') {
-        format!("{prefix}/paymentgateway_test")
+        format!("{prefix}/ferritepay_test")
     } else {
-        "postgres://postgres:postgres@localhost:5432/paymentgateway_test".into()
+        "postgres://postgres:postgres@localhost:5432/ferritepay_test".into()
     }
 }
 

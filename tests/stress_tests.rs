@@ -1,7 +1,7 @@
 mod common;
 
 use axum::{Json, Router, http::StatusCode, routing::post};
-use paymentgateway::{
+use ferritepay::{
     AppState, build_router,
     domain::Payment,
     metrics::MetricsRegistry,
@@ -103,7 +103,7 @@ async fn concurrent_router_failover_and_metrics_stay_consistent() {
 
     let pool = PgPoolOptions::new()
         .acquire_timeout(Duration::from_millis(200))
-        .connect_lazy("postgres://postgres:postgres@127.0.0.1:54321/paymentgateway")
+        .connect_lazy("postgres://postgres:postgres@127.0.0.1:54321/ferritepay")
         .unwrap();
     let metrics = MetricsRegistry::new();
     let state = AppState {

@@ -1,6 +1,6 @@
 {
   "title": "FerritePay Overview",
-  "uid": "paymentgateway-overview",
+  "uid": "ferritepay-overview",
   "schemaVersion": 39,
   "version": 1,
   "refresh": "5s",
@@ -14,7 +14,7 @@
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
       "targets": [
         {
-          "expr": "sum by (status) (rate(paymentgateway_http_requests_total[1m]))",
+          "expr": "sum by (status) (rate(ferritepay_http_requests_total[1m]))",
           "legendFormat": "{{status}}"
         }
       ]
@@ -27,15 +27,15 @@
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
       "targets": [
         {
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(paymentgateway_http_request_duration_ms_bucket[1m])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(ferritepay_http_request_duration_ms_bucket[1m])))",
           "legendFormat": "p50"
         },
         {
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(paymentgateway_http_request_duration_ms_bucket[1m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(ferritepay_http_request_duration_ms_bucket[1m])))",
           "legendFormat": "p95"
         },
         {
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(paymentgateway_http_request_duration_ms_bucket[1m])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(ferritepay_http_request_duration_ms_bucket[1m])))",
           "legendFormat": "p99"
         }
       ]
@@ -48,7 +48,7 @@
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
       "targets": [
         {
-          "expr": "sum by (action) (rate(paymentgateway_payment_actions_total[1m]))",
+          "expr": "sum by (action) (rate(ferritepay_payment_actions_total[1m]))",
           "legendFormat": "{{action}}"
         }
       ]
@@ -61,7 +61,7 @@
       "datasource": { "type": "prometheus", "uid": "Prometheus" },
       "targets": [
         {
-          "expr": "sum(rate(paymentgateway_rate_limit_exceeded_total[1m]))",
+          "expr": "sum(rate(ferritepay_rate_limit_exceeded_total[1m]))",
           "legendFormat": "429/s"
         }
       ]

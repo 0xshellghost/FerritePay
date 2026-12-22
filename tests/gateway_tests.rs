@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use paymentgateway::{
+use ferritepay::{
     AppState, build_router,
     domain::{
         AccountBalance, CaptureRecord, LedgerEntry, OutboxEvent, OutboxStatus, Payment,
@@ -40,7 +40,7 @@ fn lazy_state_with_bank_secret(
 ) -> AppState {
     let pool = PgPoolOptions::new()
         .acquire_timeout(Duration::from_millis(200))
-        .connect_lazy("postgres://postgres:postgres@127.0.0.1:54321/paymentgateway")
+        .connect_lazy("postgres://postgres:postgres@127.0.0.1:54321/ferritepay")
         .unwrap();
 
     AppState {
@@ -444,9 +444,9 @@ async fn metrics_endpoint_exposes_prometheus_counters_and_histograms() {
     assert!(content_type.contains("text/plain; version=0.0.4"));
 
     let body = metrics.text().await.unwrap();
-    assert!(body.contains("paymentgateway_http_requests_total{status=\"2xx\"} 1"));
-    assert!(body.contains("paymentgateway_http_requests_total{status=\"5xx\"} 1"));
-    assert!(body.contains("paymentgateway_http_request_duration_ms_count 2"));
+    assert!(body.contains("ferritepay_http_requests_total{status=\"2xx\"} 1"));
+    assert!(body.contains("ferritepay_http_requests_total{status=\"5xx\"} 1"));
+    assert!(body.contains("ferritepay_http_request_duration_ms_count 2"));
 
     handle.abort();
 }

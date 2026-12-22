@@ -1,5 +1,5 @@
 use axum::{Json, Router, routing::post};
-use paymentgateway::{
+use ferritepay::{
     AppState, build_router,
     domain::Payment,
     metrics::MetricsRegistry,
@@ -147,13 +147,13 @@ async fn main() {
             (external.trim_end_matches('/').to_string(), Vec::new())
         } else {
             let db_url = env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
-                "postgres://postgres:postgres@localhost:5432/paymentgateway_test".into()
+                "postgres://postgres:postgres@localhost:5432/ferritepay_test".into()
             });
             let pool = PgPoolOptions::new()
                 .max_connections(24)
                 .connect(&db_url)
                 .await
-                .expect("PostgreSQL (paymentgateway_test) must be running for local load_bench");
+                .expect("PostgreSQL (ferritepay_test) must be running for local load_bench");
             sqlx::migrate!("./migrations").run(&pool).await.unwrap();
 
             let bank_app = Router::new()

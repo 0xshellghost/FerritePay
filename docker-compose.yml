@@ -1,11 +1,11 @@
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: paymentgateway_db
+    container_name: ferritepay_db
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: paymentgateway
+      POSTGRES_DB: ferritepay
     ports:
       - "5432:5432"
     healthcheck:
@@ -18,7 +18,7 @@ services:
 
   redis:
     image: redis:7-alpine
-    container_name: paymentgateway_redis
+    container_name: ferritepay_redis
     ports:
       - "6379:6379"
     healthcheck:
@@ -29,7 +29,7 @@ services:
 
   mock_bank:
     build: .
-    container_name: paymentgateway_mock_bank
+    container_name: ferritepay_mock_bank
     profiles: ["full"]
     command: ["mock_bank"]
     ports:
@@ -37,7 +37,7 @@ services:
 
   gateway:
     build: .
-    container_name: paymentgateway_app
+    container_name: ferritepay_app
     profiles: ["full"]
     depends_on:
       postgres:
@@ -47,7 +47,7 @@ services:
       mock_bank:
         condition: service_started
     environment:
-      DATABASE_URL: postgres://postgres:postgres@postgres:5432/paymentgateway
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/ferritepay
       REDIS_URL: redis://redis:6379
       MOCK_BANK_URL: http://mock_bank:4000
       BANK_WEBHOOK_SECRET: ${BANK_WEBHOOK_SECRET:-whsec_bank_dev}
@@ -58,7 +58,7 @@ services:
 
   prometheus:
     image: prom/prometheus:v2.55.1
-    container_name: paymentgateway_prometheus
+    container_name: ferritepay_prometheus
     profiles: ["observability"]
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
@@ -70,7 +70,7 @@ services:
 
   grafana:
     image: grafana/grafana:11.3.0
-    container_name: paymentgateway_grafana
+    container_name: ferritepay_grafana
     profiles: ["observability"]
     depends_on:
       - prometheus

@@ -7,7 +7,7 @@ COPY src ./src
 COPY migrations ./migrations
 
 ENV SQLX_OFFLINE=true
-RUN cargo build --release --locked --bin paymentgateway --bin mock_bank
+RUN cargo build --release --locked --bin ferritepay --bin mock_bank
 
 FROM debian:bookworm-slim AS runtime
 
@@ -17,11 +17,11 @@ RUN apt-get update \
     && useradd -r -u 10001 -m appuser
 
 WORKDIR /app
-COPY --from=builder /app/target/release/paymentgateway /usr/local/bin/paymentgateway
+COPY --from=builder /app/target/release/ferritepay /usr/local/bin/ferritepay
 COPY --from=builder /app/target/release/mock_bank /usr/local/bin/mock_bank
 COPY --from=builder /app/migrations ./migrations
 
 USER appuser
 EXPOSE 3000 4000
 
-CMD ["paymentgateway"]
+CMD ["ferritepay"]

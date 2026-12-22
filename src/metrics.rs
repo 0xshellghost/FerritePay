@@ -100,59 +100,61 @@ impl MetricsRegistry {
         let mut out = String::with_capacity(2048);
 
         out.push_str(
-            "# HELP paymentgateway_http_requests_total Total HTTP requests by status class.\n",
+            "# HELP ferritepay_http_requests_total Total HTTP requests by status class.\n",
         );
-        out.push_str("# TYPE paymentgateway_http_requests_total counter\n");
+        out.push_str("# TYPE ferritepay_http_requests_total counter\n");
         out.push_str(&format!(
-            "paymentgateway_http_requests_total{{status=\"2xx\"}} {}\n",
+            "ferritepay_http_requests_total{{status=\"2xx\"}} {}\n",
             self.inner.http_2xx.load(Ordering::Relaxed)
         ));
         out.push_str(&format!(
-            "paymentgateway_http_requests_total{{status=\"4xx\"}} {}\n",
+            "ferritepay_http_requests_total{{status=\"4xx\"}} {}\n",
             self.inner.http_4xx.load(Ordering::Relaxed)
         ));
         out.push_str(&format!(
-            "paymentgateway_http_requests_total{{status=\"5xx\"}} {}\n",
+            "ferritepay_http_requests_total{{status=\"5xx\"}} {}\n",
             self.inner.http_5xx.load(Ordering::Relaxed)
         ));
         out.push_str(&format!(
-            "paymentgateway_http_requests_total{{status=\"other\"}} {}\n",
+            "ferritepay_http_requests_total{{status=\"other\"}} {}\n",
             self.inner.http_other.load(Ordering::Relaxed)
         ));
 
-        out.push_str("# HELP paymentgateway_http_request_duration_ms HTTP request latency histogram in milliseconds.\n");
-        out.push_str("# TYPE paymentgateway_http_request_duration_ms histogram\n");
+        out.push_str("# HELP ferritepay_http_request_duration_ms HTTP request latency histogram in milliseconds.\n");
+        out.push_str("# TYPE ferritepay_http_request_duration_ms histogram\n");
         let mut cumulative: u64 = 0;
         for (i, bound) in LATENCY_BUCKETS_MS.iter().enumerate() {
             cumulative += self.inner.latency_buckets[i].load(Ordering::Relaxed);
             out.push_str(&format!(
-                "paymentgateway_http_request_duration_ms_bucket{{le=\"{bound}\"}} {cumulative}\n"
+                "ferritepay_http_request_duration_ms_bucket{{le=\"{bound}\"}} {cumulative}\n"
             ));
         }
         cumulative += self.inner.latency_buckets[9].load(Ordering::Relaxed);
         out.push_str(&format!(
-            "paymentgateway_http_request_duration_ms_bucket{{le=\"+Inf\"}} {cumulative}\n"
+            "ferritepay_http_request_duration_ms_bucket{{le=\"+Inf\"}} {cumulative}\n"
         ));
         out.push_str(&format!(
-            "paymentgateway_http_request_duration_ms_sum {}\n",
+            "ferritepay_http_request_duration_ms_sum {}\n",
             self.inner.latency_sum_ms.load(Ordering::Relaxed)
         ));
         out.push_str(&format!(
-            "paymentgateway_http_request_duration_ms_count {}\n",
+            "ferritepay_http_request_duration_ms_count {}\n",
             self.inner.latency_count.load(Ordering::Relaxed)
         ));
 
-        out.push_str("# HELP paymentgateway_rate_limit_exceeded_total Total requests rejected with HTTP 429.\n");
-        out.push_str("# TYPE paymentgateway_rate_limit_exceeded_total counter\n");
+        out.push_str(
+            "# HELP ferritepay_rate_limit_exceeded_total Total requests rejected with HTTP 429.\n",
+        );
+        out.push_str("# TYPE ferritepay_rate_limit_exceeded_total counter\n");
         out.push_str(&format!(
-            "paymentgateway_rate_limit_exceeded_total {}\n",
+            "ferritepay_rate_limit_exceeded_total {}\n",
             self.inner.rate_limit_exceeded.load(Ordering::Relaxed)
         ));
 
         out.push_str(
-            "# HELP paymentgateway_payment_actions_total Gateway payment and settlement events.\n",
+            "# HELP ferritepay_payment_actions_total Gateway payment and settlement events.\n",
         );
-        out.push_str("# TYPE paymentgateway_payment_actions_total counter\n");
+        out.push_str("# TYPE ferritepay_payment_actions_total counter\n");
         for (action, counter) in [
             ("authorized", &self.inner.payments_authorized),
             ("pending", &self.inner.payments_pending),
@@ -163,7 +165,7 @@ impl MetricsRegistry {
             ("bank_webhook", &self.inner.bank_webhooks_verified),
         ] {
             out.push_str(&format!(
-                "paymentgateway_payment_actions_total{{action=\"{action}\"}} {}\n",
+                "ferritepay_payment_actions_total{{action=\"{action}\"}} {}\n",
                 counter.load(Ordering::Relaxed)
             ));
         }
@@ -188,16 +190,16 @@ mod tests {
         m.inc_payment_captured();
 
         let text = m.render_prometheus();
-        assert!(text.contains("paymentgateway_http_requests_total{status=\"2xx\"} 2\n"));
-        assert!(text.contains("paymentgateway_http_requests_total{status=\"4xx\"} 1\n"));
-        assert!(text.contains("paymentgateway_http_requests_total{status=\"5xx\"} 1\n"));
-        assert!(text.contains("paymentgateway_http_request_duration_ms_bucket{le=\"5\"} 1\n"));
-        assert!(text.contains("paymentgateway_http_request_duration_ms_bucket{le=\"50\"} 2\n"));
-        assert!(text.contains("paymentgateway_http_request_duration_ms_bucket{le=\"250\"} 3\n"));
-        assert!(text.contains("paymentgateway_http_request_duration_ms_bucket{le=\"+Inf\"} 4\n"));
-        assert!(text.contains("paymentgateway_http_request_duration_ms_sum 7668\n"));
-        assert!(text.contains("paymentgateway_http_request_duration_ms_count 4\n"));
-        assert!(text.contains("paymentgateway_rate_limit_exceeded_total 1\n"));
-        assert!(text.contains("paymentgateway_payment_actions_total{action=\"captured\"} 1\n"));
+        assert!(text.contains("ferritepay_http_requests_total{status=\"2xx\"} 2\n"));
+        assert!(text.contains("ferritepay_http_requests_total{status=\"4xx\"} 1\n"));
+        assert!(text.contains("ferritepay_http_requests_total{status=\"5xx\"} 1\n"));
+        assert!(text.contains("ferritepay_http_request_duration_ms_bucket{le=\"5\"} 1\n"));
+        assert!(text.contains("ferritepay_http_request_duration_ms_bucket{le=\"50\"} 2\n"));
+        assert!(text.contains("ferritepay_http_request_duration_ms_bucket{le=\"250\"} 3\n"));
+        assert!(text.contains("ferritepay_http_request_duration_ms_bucket{le=\"+Inf\"} 4\n"));
+        assert!(text.contains("ferritepay_http_request_duration_ms_sum 7668\n"));
+        assert!(text.contains("ferritepay_http_request_duration_ms_count 4\n"));
+        assert!(text.contains("ferritepay_rate_limit_exceeded_total 1\n"));
+        assert!(text.contains("ferritepay_payment_actions_total{action=\"captured\"} 1\n"));
     }
 }
