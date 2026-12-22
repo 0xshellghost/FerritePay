@@ -135,7 +135,11 @@ pub async fn rate_limit_requests(
     };
 
     match state.rate_limiter.check_limit(&subject).await {
-        RateLimitDecision::Allowed { remaining, limit } => {
+        RateLimitDecision::Allowed {
+            remaining,
+            limit,
+            reset_epoch_secs,
+        } => {
             let mut resp = next.run(req).await;
             if let Ok(v) = HeaderValue::from_str(&limit.to_string()) {
                 resp.headers_mut().insert("X-RateLimit-Limit", v);
@@ -143,12 +147,26 @@ pub async fn rate_limit_requests(
             if let Ok(v) = HeaderValue::from_str(&remaining.to_string()) {
                 resp.headers_mut().insert("X-RateLimit-Remaining", v);
             }
+            if let Ok(v) = HeaderValue::from_str(&reset_epoch_secs.to_string()) {
+                resp.headers_mut().insert("X-RateLimit-Reset", v);
+            }
             Ok(resp)
         }
-        RateLimitDecision::Exceeded { retry_after_secs } => Err(AppError::RateLimited {
-            message: "Too many requests; please retry later".into(),
+        RateLimitDecision::Exceeded {
             retry_after_secs,
-        }),
+            reset_epoch_secs,
+        } => {
+            use axum::response::IntoResponse;
+            let mut resp = AppError::RateLimited {
+                message: "Too many requests; please retry later".into(),
+                retry_after_secs,
+            }
+            .into_response();
+            if let Ok(v) = HeaderValue::from_str(&reset_epoch_secs.to_string()) {
+                resp.headers_mut().insert("X-RateLimit-Reset", v);
+            }
+            Ok(resp)
+        }
     }
 }
 

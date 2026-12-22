@@ -1,14 +1,39 @@
 use redis::{AsyncConnectionConfig, Client, Script, aio::MultiplexedConnection};
-use std::{env, sync::Arc, time::Duration};
+use std::{
+    env,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::sync::Mutex;
 
-const FIXED_WINDOW_LUA: &str = r#"
-local current = redis.call("INCR", KEYS[1])
-if current == 1 then
-    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+const SLIDING_WINDOW_LUA: &str = r#"
+local key = KEYS[1]
+local now_ms = tonumber(ARGV[1])
+local window_ms = tonumber(ARGV[2])
+local max_requests = tonumber(ARGV[3])
+local member = ARGV[4]
+
+redis.call("ZREMRANGEBYSCORE", key, "-inf", now_ms - window_ms)
+local count = redis.call("ZCARD", key)
+
+if count >= max_requests then
+    local oldest = redis.call("ZRANGE", key, 0, 0, "WITHSCORES")
+    local retry_ms = window_ms
+    if #oldest >= 2 then
+        retry_ms = math.max(1000, tonumber(oldest[2]) + window_ms - now_ms)
+    end
+    local reset_sec = math.ceil((now_ms + retry_ms) / 1000)
+    return {0, 0, math.ceil(retry_ms / 1000), reset_sec}
 end
-local ttl = redis.call("TTL", KEYS[1])
-return {current, ttl}
+
+redis.call("ZADD", key, now_ms, member)
+redis.call("PEXPIRE", key, window_ms)
+local remaining = max_requests - (count + 1)
+local reset_sec = math.ceil((now_ms + window_ms) / 1000)
+return {1, remaining, 0, reset_sec}
 "#;
 
 #[derive(Debug, Clone)]
@@ -47,15 +72,56 @@ impl RateLimitConfig {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RateLimitDecision {
-    Allowed { remaining: u64, limit: u64 },
-    Exceeded { retry_after_secs: u64 },
+    Allowed {
+        remaining: u64,
+        limit: u64,
+        reset_epoch_secs: u64,
+    },
+    Exceeded {
+        retry_after_secs: u64,
+        reset_epoch_secs: u64,
+    },
 }
 
 #[derive(Clone)]
 pub struct RateLimiter {
     client: Option<Client>,
     conn: Arc<Mutex<Option<MultiplexedConnection>>>,
+    seq: Arc<AtomicU64>,
     config: RateLimitConfig,
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn parse_sliding_window_reply(
+    allowed: i64,
+    remaining: i64,
+    retry_after: i64,
+    reset_epoch: i64,
+    config: &RateLimitConfig,
+) -> RateLimitDecision {
+    let reset_epoch_secs = reset_epoch.max(0) as u64;
+    if allowed == 1 {
+        RateLimitDecision::Allowed {
+            remaining: remaining.max(0) as u64,
+            limit: config.max_requests,
+            reset_epoch_secs,
+        }
+    } else {
+        RateLimitDecision::Exceeded {
+            retry_after_secs: if retry_after > 0 {
+                retry_after as u64
+            } else {
+                config.window_secs
+            },
+            reset_epoch_secs,
+        }
+    }
 }
 
 impl RateLimiter {
@@ -71,6 +137,7 @@ impl RateLimiter {
         Ok(Self {
             client,
             conn: Arc::new(Mutex::new(None)),
+            seq: Arc::new(AtomicU64::new(0)),
             config,
         })
     }
@@ -79,7 +146,17 @@ impl RateLimiter {
         Self {
             client: None,
             conn: Arc::new(Mutex::new(None)),
+            seq: Arc::new(AtomicU64::new(0)),
             config: RateLimitConfig::default(),
+        }
+    }
+
+    fn fail_open_decision(&self) -> RateLimitDecision {
+        let now_secs = current_epoch_ms() / 1000;
+        RateLimitDecision::Allowed {
+            remaining: self.config.max_requests,
+            limit: self.config.max_requests,
+            reset_epoch_secs: now_secs + self.config.window_secs,
         }
     }
 
@@ -122,56 +199,46 @@ impl RateLimiter {
         }
     }
 
-    /// Evaluates a Redis fixed-window limit for `subject`.
+    /// Evaluates a Redis sorted-set sliding-window rate limit for `subject`.
     /// Fails open if Redis is unavailable so transient cache outages do not block payments.
     pub async fn check_limit(&self, subject: &str) -> RateLimitDecision {
         if self.client.is_none() {
-            return RateLimitDecision::Allowed {
-                remaining: self.config.max_requests,
-                limit: self.config.max_requests,
-            };
+            return self.fail_open_decision();
         }
 
         let Ok(mut conn) = self.connection().await else {
             tracing::warn!("Redis unavailable for rate limiting '{subject}'; failing open");
-            return RateLimitDecision::Allowed {
-                remaining: self.config.max_requests,
-                limit: self.config.max_requests,
-            };
+            return self.fail_open_decision();
         };
 
-        let key = format!("ratelimit:{subject}");
-        let script = Script::new(FIXED_WINDOW_LUA);
+        let now_ms = current_epoch_ms();
+        let window_ms = self.config.window_secs.saturating_mul(1000);
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let member = format!("{now_ms}:{seq}");
+
+        let key = format!("ratelimit:sw:{subject}");
+        let script = Script::new(SLIDING_WINDOW_LUA);
 
         match script
             .key(&key)
-            .arg(self.config.window_secs)
-            .invoke_async::<(i64, i64)>(&mut conn)
+            .arg(now_ms)
+            .arg(window_ms)
+            .arg(self.config.max_requests)
+            .arg(member)
+            .invoke_async::<(i64, i64, i64, i64)>(&mut conn)
             .await
         {
-            Ok((count, ttl)) => {
-                let count = count.max(0) as u64;
-                if count > self.config.max_requests {
-                    let retry_after_secs = if ttl > 0 {
-                        ttl as u64
-                    } else {
-                        self.config.window_secs
-                    };
-                    RateLimitDecision::Exceeded { retry_after_secs }
-                } else {
-                    RateLimitDecision::Allowed {
-                        remaining: self.config.max_requests - count,
-                        limit: self.config.max_requests,
-                    }
-                }
-            }
+            Ok((allowed, remaining, retry_after, reset_epoch)) => parse_sliding_window_reply(
+                allowed,
+                remaining,
+                retry_after,
+                reset_epoch,
+                &self.config,
+            ),
             Err(e) => {
                 tracing::warn!("Redis rate limit evaluation failed for '{subject}': {e}");
                 self.clear_connection().await;
-                RateLimitDecision::Allowed {
-                    remaining: self.config.max_requests,
-                    limit: self.config.max_requests,
-                }
+                self.fail_open_decision()
             }
         }
     }
@@ -184,13 +251,43 @@ mod tests {
     #[tokio::test]
     async fn disabled_limiter_fails_open() {
         let limiter = RateLimiter::disabled();
-        assert_eq!(
-            limiter.check_limit("merchant:123").await,
+        match limiter.check_limit("merchant:123").await {
             RateLimitDecision::Allowed {
-                remaining: 60,
-                limit: 60
+                remaining,
+                limit,
+                reset_epoch_secs,
+            } => {
+                assert_eq!(remaining, 60);
+                assert_eq!(limit, 60);
+                assert!(reset_epoch_secs > 0);
+            }
+            other => panic!("expected Allowed, got {other:?}"),
+        }
+        assert!(limiter.ping().await.is_err());
+    }
+
+    #[test]
+    fn parses_sliding_window_allowed_and_exceeded_replies() {
+        let cfg = RateLimitConfig {
+            max_requests: 10,
+            window_secs: 30,
+        };
+
+        assert_eq!(
+            parse_sliding_window_reply(1, 7, 0, 1_700_000_030, &cfg),
+            RateLimitDecision::Allowed {
+                remaining: 7,
+                limit: 10,
+                reset_epoch_secs: 1_700_000_030,
             }
         );
-        assert!(limiter.ping().await.is_err());
+
+        assert_eq!(
+            parse_sliding_window_reply(0, 0, 12, 1_700_000_012, &cfg),
+            RateLimitDecision::Exceeded {
+                retry_after_secs: 12,
+                reset_epoch_secs: 1_700_000_012,
+            }
+        );
     }
 }
