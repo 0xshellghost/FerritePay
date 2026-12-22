@@ -1,0 +1,160 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE outbox_events\n        SET status = 'PENDING',\n            retry_count = 0,\n            next_retry_at = NOW(),\n            processing_started_at = NULL,\n            last_error = NULL\n        WHERE id = $1 AND status = 'DEAD_LETTER'\n        RETURNING id, payment_id, event_type, payload,\n                  status AS \"status: OutboxStatus\",\n                  retry_count, next_retry_at, processing_started_at, last_error, delivered_at, created_at\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "outbox_events",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "payment_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "outbox_events",
+            "name": "payment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "event_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "outbox_events",
+            "name": "event_type"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "payload",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "outbox_events",
+            "name": "payload"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "status: OutboxStatus",
+        "type_info": {
+          "Custom": {
+            "name": "outbox_status",
+            "kind": {
+              "Enum": [
+                "PENDING",
+                "PROCESSING",
+                "DELIVERED",
+                "DEAD_LETTER"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "outbox_events",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "retry_count",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "outbox_events",
+            "name": "retry_count"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "next_retry_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "outbox_events",
+            "name": "next_retry_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "processing_started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "outbox_events",
+            "name": "processing_started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "last_error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "outbox_events",
+            "name": "last_error"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "delivered_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "outbox_events",
+            "name": "delivered_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "outbox_events",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "ae06e7611db32a5f658a03f54c5082fb3ea05afc932600b29cd4bf8defe50a67"
+}

@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT status AS \"status: OutboxStatus\" FROM outbox_events WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status: OutboxStatus",
+        "type_info": {
+          "Custom": {
+            "name": "outbox_status",
+            "kind": {
+              "Enum": [
+                "PENDING",
+                "PROCESSING",
+                "DELIVERED",
+                "DEAD_LETTER"
+              ]
+            }
+          }
+        },
+        "origin": {
+          "Table": {
+            "table": "outbox_events",
+            "name": "status"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "00710a777d6cc73ee94e12e443c81484ae2edf89cbc8826816b48a1dc2387b7c"
+}

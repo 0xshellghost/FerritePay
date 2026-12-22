@@ -20,15 +20,15 @@ pub async fn insert_event<'e, E>(
 where
     E: PgExecutor<'e>,
 {
-    sqlx::query(
+    sqlx::query!(
         r#"
         INSERT INTO outbox_events (payment_id, event_type, payload)
         VALUES ($1, $2, $3)
         "#,
+        payment_id,
+        event_type,
+        payload
     )
-    .bind(payment_id)
-    .bind(event_type)
-    .bind(payload)
     .execute(executor)
     .await?;
 
@@ -41,7 +41,8 @@ pub async fn upsert_merchant_webhook(
     webhook_url: &str,
     secret: &str,
 ) -> Result<MerchantWebhookInfo, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as!(
+        MerchantWebhookInfo,
         r#"
         INSERT INTO merchant_webhooks (merchant_id, webhook_url, secret)
         VALUES ($1, $2, $3)
@@ -51,10 +52,10 @@ pub async fn upsert_merchant_webhook(
             updated_at = NOW()
         RETURNING merchant_id, webhook_url, created_at, updated_at
         "#,
+        merchant_id,
+        webhook_url,
+        secret
     )
-    .bind(merchant_id)
-    .bind(webhook_url)
-    .bind(secret)
     .fetch_one(pool)
     .await
 }
@@ -63,16 +64,18 @@ pub async fn fetch_events_by_payment(
     pool: &PgPool,
     payment_id: Uuid,
 ) -> Result<Vec<OutboxEvent>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as!(
+        OutboxEvent,
         r#"
-        SELECT id, payment_id, event_type, payload, status, retry_count,
-               next_retry_at, processing_started_at, last_error, delivered_at, created_at
+        SELECT id, payment_id, event_type, payload,
+               status AS "status: OutboxStatus",
+               retry_count, next_retry_at, processing_started_at, last_error, delivered_at, created_at
         FROM outbox_events
         WHERE payment_id = $1
         ORDER BY created_at ASC, id ASC
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_all(pool)
     .await
 }
@@ -81,7 +84,7 @@ pub async fn requeue_stale_processing(
     pool: &PgPool,
     stale_before: DateTime<Utc>,
 ) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query(
+    let result = sqlx::query!(
         r#"
         UPDATE outbox_events
         SET status = 'PENDING',
@@ -90,8 +93,8 @@ pub async fn requeue_stale_processing(
         WHERE status = 'PROCESSING'
           AND processing_started_at <= $1
         "#,
+        stale_before
     )
-    .bind(stale_before)
     .execute(pool)
     .await?;
 
@@ -103,7 +106,8 @@ pub async fn claim_pending_batch(
     limit: i64,
 ) -> Result<Vec<OutboxEvent>, sqlx::Error> {
     // FOR UPDATE SKIP LOCKED allows multiple gateway instances to process outbox rows safely.
-    sqlx::query_as(
+    sqlx::query_as!(
+        OutboxEvent,
         r#"
         WITH next_batch AS (
             SELECT id
@@ -119,11 +123,13 @@ pub async fn claim_pending_batch(
             processing_started_at = NOW()
         FROM next_batch
         WHERE o.id = next_batch.id
-        RETURNING o.id, o.payment_id, o.event_type, o.payload, o.status, o.retry_count,
-                  o.next_retry_at, o.processing_started_at, o.last_error, o.delivered_at, o.created_at
+        RETURNING o.id, o.payment_id, o.event_type, o.payload,
+                  o.status AS "status: OutboxStatus",
+                  o.retry_count, o.next_retry_at, o.processing_started_at,
+                  o.last_error, o.delivered_at, o.created_at
         "#,
+        limit
     )
-    .bind(limit)
     .fetch_all(pool)
     .await
 }
@@ -132,21 +138,22 @@ pub async fn fetch_webhook_for_payment(
     pool: &PgPool,
     payment_id: Uuid,
 ) -> Result<Option<MerchantWebhookConfig>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as!(
+        MerchantWebhookConfig,
         r#"
         SELECT mw.webhook_url, mw.secret
         FROM payments p
         JOIN merchant_webhooks mw ON mw.merchant_id = p.merchant_id
         WHERE p.id = $1
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_optional(pool)
     .await
 }
 
 pub async fn mark_delivered(pool: &PgPool, event_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    sqlx::query!(
         r#"
         UPDATE outbox_events
         SET status = 'DELIVERED',
@@ -155,8 +162,8 @@ pub async fn mark_delivered(pool: &PgPool, event_id: Uuid) -> Result<(), sqlx::E
             last_error = NULL
         WHERE id = $1 AND status = 'PROCESSING'
         "#,
+        event_id
     )
-    .bind(event_id)
     .execute(pool)
     .await?;
 
@@ -170,7 +177,7 @@ pub async fn mark_retry(
     next_retry_at: DateTime<Utc>,
     last_error: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    sqlx::query!(
         r#"
         UPDATE outbox_events
         SET status = 'PENDING',
@@ -180,11 +187,11 @@ pub async fn mark_retry(
             last_error = $3
         WHERE id = $4 AND status = 'PROCESSING'
         "#,
+        retry_count,
+        next_retry_at,
+        last_error,
+        event_id
     )
-    .bind(retry_count)
-    .bind(next_retry_at)
-    .bind(last_error)
-    .bind(event_id)
     .execute(pool)
     .await?;
 
@@ -197,7 +204,7 @@ pub async fn mark_dead_letter(
     retry_count: i32,
     last_error: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    sqlx::query!(
         r#"
         UPDATE outbox_events
         SET status = 'DEAD_LETTER',
@@ -206,10 +213,10 @@ pub async fn mark_dead_letter(
             last_error = $2
         WHERE id = $3 AND status = 'PROCESSING'
         "#,
+        retry_count,
+        last_error,
+        event_id
     )
-    .bind(retry_count)
-    .bind(last_error)
-    .bind(event_id)
     .execute(pool)
     .await?;
 
@@ -221,18 +228,20 @@ pub async fn list_events(
     status: Option<OutboxStatus>,
     limit: i64,
 ) -> Result<Vec<OutboxEvent>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as!(
+        OutboxEvent,
         r#"
-        SELECT id, payment_id, event_type, payload, status, retry_count,
-               next_retry_at, processing_started_at, last_error, delivered_at, created_at
+        SELECT id, payment_id, event_type, payload,
+               status AS "status: OutboxStatus",
+               retry_count, next_retry_at, processing_started_at, last_error, delivered_at, created_at
         FROM outbox_events
         WHERE ($1::outbox_status IS NULL OR status = $1)
         ORDER BY created_at DESC, id DESC
         LIMIT $2
         "#,
+        status as Option<OutboxStatus>,
+        limit.clamp(1, 100)
     )
-    .bind(status)
-    .bind(limit.clamp(1, 100))
     .fetch_all(pool)
     .await
 }
@@ -241,7 +250,8 @@ pub async fn replay_dead_letter_event(
     pool: &PgPool,
     event_id: Uuid,
 ) -> Result<OutboxEvent, AppError> {
-    if let Some(updated) = sqlx::query_as::<_, OutboxEvent>(
+    if let Some(updated) = sqlx::query_as!(
+        OutboxEvent,
         r#"
         UPDATE outbox_events
         SET status = 'PENDING',
@@ -250,22 +260,24 @@ pub async fn replay_dead_letter_event(
             processing_started_at = NULL,
             last_error = NULL
         WHERE id = $1 AND status = 'DEAD_LETTER'
-        RETURNING id, payment_id, event_type, payload, status, retry_count,
-                  next_retry_at, processing_started_at, last_error, delivered_at, created_at
+        RETURNING id, payment_id, event_type, payload,
+                  status AS "status: OutboxStatus",
+                  retry_count, next_retry_at, processing_started_at, last_error, delivered_at, created_at
         "#,
+        event_id
     )
-    .bind(event_id)
     .fetch_optional(pool)
     .await?
     {
         return Ok(updated);
     }
 
-    let existing: Option<OutboxStatus> =
-        sqlx::query_scalar("SELECT status FROM outbox_events WHERE id = $1")
-            .bind(event_id)
-            .fetch_optional(pool)
-            .await?;
+    let existing = sqlx::query_scalar!(
+        r#"SELECT status AS "status: OutboxStatus" FROM outbox_events WHERE id = $1"#,
+        event_id
+    )
+    .fetch_optional(pool)
+    .await?;
 
     match existing {
         None => Err(AppError::NotFound(format!(

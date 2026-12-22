@@ -2,7 +2,9 @@ use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-use crate::domain::{AccountBalance, AppError, EntryDirection, LedgerEntry, Payment, Payout};
+use crate::domain::{
+    AccountBalance, AppError, EntryDirection, LedgerEntry, Payment, Payout, PayoutStatus,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerLeg {
@@ -258,24 +260,22 @@ async fn ensure_account(
     name: &str,
     currency: &str,
 ) -> Result<Uuid, sqlx::Error> {
-    if let Some(id) = sqlx::query_scalar::<_, Uuid>("SELECT id FROM accounts WHERE name = $1")
-        .bind(name)
+    if let Some(id) = sqlx::query_scalar!("SELECT id FROM accounts WHERE name = $1", name)
         .fetch_optional(&mut **tx)
         .await?
     {
         return Ok(id);
     }
 
-    sqlx::query(
+    sqlx::query!(
         "INSERT INTO accounts (name, currency) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
+        name,
+        currency
     )
-    .bind(name)
-    .bind(currency)
     .execute(&mut **tx)
     .await?;
 
-    sqlx::query_scalar::<_, Uuid>("SELECT id FROM accounts WHERE name = $1")
-        .bind(name)
+    sqlx::query_scalar!("SELECT id FROM accounts WHERE name = $1", name)
         .fetch_one(&mut **tx)
         .await
 }
@@ -291,7 +291,7 @@ async fn lock_accounts_sorted(
     deltas: &[AccountDelta],
 ) -> Result<Vec<(Uuid, i64)>, sqlx::Error> {
     let ids: Vec<Uuid> = deltas.iter().map(|d| d.account_id).collect();
-    sqlx::query_as(
+    let rows = sqlx::query!(
         r#"
         SELECT id, balance
         FROM accounts
@@ -299,10 +299,11 @@ async fn lock_accounts_sorted(
         ORDER BY id ASC
         FOR UPDATE
         "#,
+        &ids
     )
-    .bind(&ids)
     .fetch_all(&mut **tx)
-    .await
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r.balance)).collect())
 }
 
 async fn write_legs_locked(
@@ -319,25 +320,25 @@ async fn write_legs_locked(
     let transaction_id = Uuid::new_v4();
 
     for leg in legs {
-        sqlx::query(
+        sqlx::query!(
             r#"
             INSERT INTO ledger_entries (transaction_id, payment_id, payout_id, account_id, direction, amount)
             VALUES ($1, $2, $3, $4, $5, $6)
             "#,
+            transaction_id,
+            payment_id,
+            payout_id,
+            leg.account_id,
+            leg.direction as EntryDirection,
+            leg.amount
         )
-        .bind(transaction_id)
-        .bind(payment_id)
-        .bind(payout_id)
-        .bind(leg.account_id)
-        .bind(leg.direction)
-        .bind(leg.amount)
         .execute(&mut **tx)
         .await?;
     }
 
     for delta in deltas {
         let net_delta = delta.credit_delta - delta.debit_delta;
-        sqlx::query(
+        sqlx::query!(
             r#"
             UPDATE accounts
             SET
@@ -346,11 +347,11 @@ async fn write_legs_locked(
                 balance       = balance + $4
             WHERE id = $1
             "#,
+            delta.account_id,
+            delta.credit_delta,
+            delta.debit_delta,
+            net_delta
         )
-        .bind(delta.account_id)
-        .bind(delta.credit_delta)
-        .bind(delta.debit_delta)
-        .bind(net_delta)
         .execute(&mut **tx)
         .await?;
     }
@@ -412,21 +413,20 @@ pub async fn post_partial_refund_entries(
 
     let fee_name = fee_account_name(currency);
     let fee_account_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM accounts WHERE name = $1")
-            .bind(&fee_name)
+        sqlx::query_scalar!("SELECT id FROM accounts WHERE name = $1", fee_name)
             .fetch_optional(&mut **tx)
             .await?;
 
     let remaining_fee: i64 = if let Some(fee_id) = fee_account_id {
-        sqlx::query_scalar(
+        sqlx::query_scalar!(
             r#"
-            SELECT COALESCE(SUM(CASE WHEN direction = 'CREDIT' THEN amount ELSE -amount END), 0)::BIGINT
+            SELECT COALESCE(SUM(CASE WHEN direction = 'CREDIT' THEN amount ELSE -amount END), 0)::BIGINT AS "remaining_fee!"
             FROM ledger_entries
             WHERE payment_id = $1 AND account_id = $2
             "#,
+            payment.id,
+            fee_id
         )
-        .bind(payment.id)
-        .bind(fee_id)
         .fetch_one(&mut **tx)
         .await?
     } else {
@@ -470,17 +470,21 @@ pub async fn create_payout(
         )));
     }
 
-    let payout: Payout = sqlx::query_as(
+    let payout = sqlx::query_as!(
+        Payout,
         r#"
         INSERT INTO payouts (merchant_id, amount, currency, status, destination)
         VALUES ($1, $2, $3, 'PAID', $4)
-        RETURNING id, merchant_id, amount, TRIM(currency) AS currency, status, destination, created_at
+        RETURNING id, merchant_id, amount,
+                  TRIM(currency) AS "currency!",
+                  status AS "status: PayoutStatus",
+                  destination, created_at
         "#,
+        merchant_id,
+        amount,
+        currency,
+        destination
     )
-    .bind(merchant_id)
-    .bind(amount)
-    .bind(currency)
-    .bind(destination)
     .fetch_one(&mut **tx)
     .await?;
 
@@ -492,15 +496,19 @@ pub async fn fetch_merchant_payouts(
     pool: &PgPool,
     merchant_id: Uuid,
 ) -> Result<Vec<Payout>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as!(
+        Payout,
         r#"
-        SELECT id, merchant_id, amount, TRIM(currency) AS currency, status, destination, created_at
+        SELECT id, merchant_id, amount,
+               TRIM(currency) AS "currency!",
+               status AS "status: PayoutStatus",
+               destination, created_at
         FROM payouts
         WHERE merchant_id = $1
         ORDER BY created_at DESC, id DESC
         "#,
+        merchant_id
     )
-    .bind(merchant_id)
     .fetch_all(pool)
     .await
 }
@@ -509,15 +517,18 @@ pub async fn fetch_entries_by_payment(
     pool: &PgPool,
     payment_id: Uuid,
 ) -> Result<Vec<LedgerEntry>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as!(
+        LedgerEntry,
         r#"
-        SELECT id, transaction_id, payment_id, payout_id, account_id, direction, amount, created_at
+        SELECT id, transaction_id, payment_id, payout_id, account_id,
+               direction AS "direction: EntryDirection",
+               amount, created_at
         FROM ledger_entries
         WHERE payment_id = $1
         ORDER BY created_at ASC, id ASC
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_all(pool)
     .await
 }
@@ -526,20 +537,21 @@ pub async fn fetch_account_balance(
     pool: &PgPool,
     account_id: Uuid,
 ) -> Result<Option<AccountBalance>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as!(
+        AccountBalance,
         r#"
         SELECT
             id AS account_id,
             name,
-            TRIM(currency) AS currency,
+            TRIM(currency) AS "currency!",
             total_credits,
             total_debits,
             balance
         FROM accounts
         WHERE id = $1
         "#,
+        account_id
     )
-    .bind(account_id)
     .fetch_optional(pool)
     .await
 }
@@ -549,12 +561,13 @@ pub async fn fetch_merchant_balances(
     merchant_id: Uuid,
 ) -> Result<Vec<AccountBalance>, sqlx::Error> {
     let prefix = format!("merchant_{merchant_id}_%");
-    sqlx::query_as(
+    sqlx::query_as!(
+        AccountBalance,
         r#"
         SELECT
             id AS account_id,
             name,
-            TRIM(currency) AS currency,
+            TRIM(currency) AS "currency!",
             total_credits,
             total_debits,
             balance
@@ -562,8 +575,8 @@ pub async fn fetch_merchant_balances(
         WHERE name LIKE $1
         ORDER BY name ASC
         "#,
+        prefix
     )
-    .bind(prefix)
     .fetch_all(pool)
     .await
 }

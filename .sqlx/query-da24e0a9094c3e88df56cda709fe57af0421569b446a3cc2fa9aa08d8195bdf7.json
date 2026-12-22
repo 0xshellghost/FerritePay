@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE idempotency_keys\n        SET response_status = $1, response_body = $2\n        WHERE merchant_id = $3 AND idempotency_key = $4\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int2",
+        "Jsonb",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "da24e0a9094c3e88df56cda709fe57af0421569b446a3cc2fa9aa08d8195bdf7"
+}

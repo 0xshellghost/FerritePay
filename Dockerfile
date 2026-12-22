@@ -2,9 +2,11 @@ FROM rust:1-slim-bookworm AS builder
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
+COPY .sqlx ./.sqlx
 COPY src ./src
 COPY migrations ./migrations
 
+ENV SQLX_OFFLINE=true
 RUN cargo build --release --locked --bin paymentgateway --bin mock_bank
 
 FROM debian:bookworm-slim AS runtime

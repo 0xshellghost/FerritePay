@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE captures\n        SET status = 'FAILED', failure_reason = $1, updated_at = NOW()\n        WHERE id = $2 AND payment_id = $3 AND status = 'PENDING'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9b7a3776489049b1dd7721e21243c2fe16b7f785b004a63b57dc77f81d503777"
+}

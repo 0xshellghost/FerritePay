@@ -41,17 +41,18 @@ pub async fn create_api_key(
     let key_prefix = token_prefix(&raw_token);
     let key_hash = hash_api_token(&raw_token);
 
-    let key: ApiKeySummary = sqlx::query_as(
+    let key = sqlx::query_as!(
+        ApiKeySummary,
         r#"
         INSERT INTO api_keys (name, key_prefix, key_hash, merchant_id)
         VALUES ($1, $2, $3, $4)
         RETURNING id, name, key_prefix, merchant_id, revoked_at, last_used_at, created_at
         "#,
+        name,
+        key_prefix,
+        key_hash,
+        merchant_id
     )
-    .bind(name)
-    .bind(&key_prefix)
-    .bind(&key_hash)
-    .bind(merchant_id)
     .fetch_one(pool)
     .await?;
 
@@ -62,15 +63,16 @@ pub async fn lookup_active_key_by_hash(
     pool: &PgPool,
     key_hash: &str,
 ) -> Result<Option<(String, Option<Uuid>)>, sqlx::Error> {
-    let rec: Option<DbApiKeyRecord> = sqlx::query_as(
+    let rec = sqlx::query_as!(
+        DbApiKeyRecord,
         r#"
         UPDATE api_keys
         SET last_used_at = NOW()
         WHERE key_hash = $1 AND revoked_at IS NULL
         RETURNING id, key_prefix, key_hash, merchant_id, revoked_at
         "#,
+        key_hash
     )
-    .bind(key_hash)
     .fetch_optional(pool)
     .await?;
 
@@ -78,9 +80,11 @@ pub async fn lookup_active_key_by_hash(
 }
 
 pub async fn has_active_keys(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM api_keys WHERE revoked_at IS NULL)")
-        .fetch_one(pool)
-        .await
+    sqlx::query_scalar!(
+        r#"SELECT EXISTS (SELECT 1 FROM api_keys WHERE revoked_at IS NULL) AS "exists!""#
+    )
+    .fetch_one(pool)
+    .await
 }
 
 pub async fn list_api_keys(
@@ -89,25 +93,27 @@ pub async fn list_api_keys(
 ) -> Result<Vec<ApiKeySummary>, sqlx::Error> {
     match merchant_id {
         Some(mid) => {
-            sqlx::query_as(
+            sqlx::query_as!(
+                ApiKeySummary,
                 r#"
                 SELECT id, name, key_prefix, merchant_id, revoked_at, last_used_at, created_at
                 FROM api_keys
                 WHERE merchant_id = $1
                 ORDER BY created_at DESC, id DESC
                 "#,
+                mid
             )
-            .bind(mid)
             .fetch_all(pool)
             .await
         }
         None => {
-            sqlx::query_as(
+            sqlx::query_as!(
+                ApiKeySummary,
                 r#"
                 SELECT id, name, key_prefix, merchant_id, revoked_at, last_used_at, created_at
                 FROM api_keys
                 ORDER BY created_at DESC, id DESC
-                "#,
+                "#
             )
             .fetch_all(pool)
             .await
@@ -122,14 +128,15 @@ pub async fn revoke_api_key(
     key_id: Uuid,
     caller_merchant_id: Option<Uuid>,
 ) -> Result<(ApiKeySummary, String), AppError> {
-    let existing: DbApiKeyRecord = sqlx::query_as(
+    let existing = sqlx::query_as!(
+        DbApiKeyRecord,
         r#"
         SELECT id, key_prefix, key_hash, merchant_id, revoked_at
         FROM api_keys
         WHERE id = $1
         "#,
+        key_id
     )
-    .bind(key_id)
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| AppError::NotFound(format!("API key {key_id} not found")))?;
@@ -142,15 +149,16 @@ pub async fn revoke_api_key(
         ));
     }
 
-    let summary: ApiKeySummary = sqlx::query_as(
+    let summary = sqlx::query_as!(
+        ApiKeySummary,
         r#"
         UPDATE api_keys
         SET revoked_at = COALESCE(revoked_at, NOW())
         WHERE id = $1
         RETURNING id, name, key_prefix, merchant_id, revoked_at, last_used_at, created_at
         "#,
+        key_id
     )
-    .bind(key_id)
     .fetch_one(pool)
     .await?;
 
@@ -164,16 +172,16 @@ pub async fn insert_audit_log(
     resource_id: Option<Uuid>,
     metadata: Value,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    sqlx::query!(
         r#"
         INSERT INTO audit_logs (actor_key_id, action, resource_id, metadata)
         VALUES ($1, $2, $3, $4)
         "#,
+        actor_key_id,
+        action,
+        resource_id,
+        metadata
     )
-    .bind(actor_key_id)
-    .bind(action)
-    .bind(resource_id)
-    .bind(metadata)
     .execute(pool)
     .await?;
     Ok(())
@@ -183,15 +191,16 @@ pub async fn fetch_audit_logs(
     pool: &PgPool,
     limit: i64,
 ) -> Result<Vec<AuditLogRecord>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as!(
+        AuditLogRecord,
         r#"
         SELECT id, actor_key_id, action, resource_id, metadata, created_at
         FROM audit_logs
         ORDER BY created_at DESC, id DESC
         LIMIT $1
         "#,
+        limit
     )
-    .bind(limit)
     .fetch_all(pool)
     .await
 }

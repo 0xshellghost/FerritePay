@@ -49,7 +49,7 @@ pub async fn prune_once(
     pool: &PgPool,
     cfg: &RetentionConfig,
 ) -> Result<RetentionReport, sqlx::Error> {
-    let idem_res = sqlx::query(
+    let idem_res = sqlx::query!(
         r#"
         DELETE FROM idempotency_keys
         WHERE ctid IN (
@@ -60,13 +60,13 @@ pub async fn prune_once(
             LIMIT $1
         )
         "#,
+        cfg.batch_size
     )
-    .bind(cfg.batch_size)
     .execute(pool)
     .await?;
 
     let outbox_retention_secs = cfg.outbox_delivered_retention.as_secs() as f64;
-    let outbox_res = sqlx::query(
+    let outbox_res = sqlx::query!(
         r#"
         DELETE FROM outbox_events
         WHERE id IN (
@@ -74,14 +74,14 @@ pub async fn prune_once(
             FROM outbox_events
             WHERE status = 'DELIVERED'
               AND delivered_at IS NOT NULL
-              AND delivered_at < NOW() - ($1 * INTERVAL '1 second')
+              AND delivered_at < NOW() - ($1::DOUBLE PRECISION * INTERVAL '1 second')
             ORDER BY delivered_at ASC
             LIMIT $2
         )
         "#,
+        outbox_retention_secs,
+        cfg.batch_size
     )
-    .bind(outbox_retention_secs)
-    .bind(cfg.batch_size)
     .execute(pool)
     .await?;
 

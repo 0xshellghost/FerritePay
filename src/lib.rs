@@ -104,7 +104,7 @@ async fn prometheus_metrics(State(state): State<AppState>) -> impl IntoResponse 
 }
 
 async fn readiness_check(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
-    let pg_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+    let pg_ok = sqlx::query_scalar!("SELECT 1 AS \"ok!\"")
         .fetch_one(&state.pool)
         .await
         .is_ok();

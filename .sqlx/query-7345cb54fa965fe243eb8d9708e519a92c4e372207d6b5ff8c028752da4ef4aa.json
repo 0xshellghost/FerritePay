@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE outbox_events\n        SET status = 'DELIVERED',\n            delivered_at = NOW(),\n            processing_started_at = NULL,\n            last_error = NULL\n        WHERE id = $1 AND status = 'PROCESSING'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7345cb54fa965fe243eb8d9708e519a92c4e372207d6b5ff8c028752da4ef4aa"
+}

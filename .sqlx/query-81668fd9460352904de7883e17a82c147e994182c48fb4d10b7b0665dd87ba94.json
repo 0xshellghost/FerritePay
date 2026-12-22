@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE refunds\n        SET status = 'FAILED', failure_reason = $1, updated_at = NOW()\n        WHERE id = $2 AND payment_id = $3 AND status = 'PENDING'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "81668fd9460352904de7883e17a82c147e994182c48fb4d10b7b0665dd87ba94"
+}

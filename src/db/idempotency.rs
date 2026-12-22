@@ -1,5 +1,5 @@
 use serde_json::Value;
-use sqlx::{PgExecutor, Postgres, Row, Transaction};
+use sqlx::{PgExecutor, Postgres, Transaction};
 use uuid::Uuid;
 
 pub struct ExistingIdempotencyRecord {
@@ -19,7 +19,7 @@ pub async fn claim_key(
     idempotency_key: &str,
     request_hash: &str,
 ) -> Result<ClaimResult, sqlx::Error> {
-    let inserted = sqlx::query(
+    let inserted = sqlx::query!(
         r#"
         INSERT INTO idempotency_keys (idempotency_key, merchant_id, request_hash)
         VALUES ($1, $2, $3)
@@ -31,10 +31,10 @@ pub async fn claim_key(
             expires_at = NOW() + INTERVAL '24 hours'
         WHERE idempotency_keys.expires_at <= NOW()
         "#,
+        idempotency_key,
+        merchant_id,
+        request_hash
     )
-    .bind(idempotency_key)
-    .bind(merchant_id)
-    .bind(request_hash)
     .execute(&mut **tx)
     .await?;
 
@@ -42,23 +42,20 @@ pub async fn claim_key(
         return Ok(ClaimResult::Claimed);
     }
 
-    let row = sqlx::query(
+    let existing = sqlx::query_as!(
+        ExistingIdempotencyRecord,
         r#"
         SELECT request_hash, response_status, response_body
         FROM idempotency_keys
         WHERE merchant_id = $1 AND idempotency_key = $2
         "#,
+        merchant_id,
+        idempotency_key
     )
-    .bind(merchant_id)
-    .bind(idempotency_key)
     .fetch_one(&mut **tx)
     .await?;
 
-    Ok(ClaimResult::Existing(ExistingIdempotencyRecord {
-        request_hash: row.get("request_hash"),
-        response_status: row.get("response_status"),
-        response_body: row.get("response_body"),
-    }))
+    Ok(ClaimResult::Existing(existing))
 }
 
 pub async fn save_response<'e, E>(
@@ -71,17 +68,17 @@ pub async fn save_response<'e, E>(
 where
     E: PgExecutor<'e>,
 {
-    sqlx::query(
+    sqlx::query!(
         r#"
         UPDATE idempotency_keys
         SET response_status = $1, response_body = $2
         WHERE merchant_id = $3 AND idempotency_key = $4
         "#,
+        response_status,
+        response_body,
+        merchant_id,
+        idempotency_key
     )
-    .bind(response_status)
-    .bind(response_body)
-    .bind(merchant_id)
-    .bind(idempotency_key)
     .execute(executor)
     .await?;
 

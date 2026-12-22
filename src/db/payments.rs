@@ -16,16 +16,19 @@ pub async fn insert_pending<'e, E>(
 where
     E: PgExecutor<'e>,
 {
-    sqlx::query_as(
+    sqlx::query_as!(
+        Payment,
         r#"
         INSERT INTO payments (merchant_id, amount, currency, status)
         VALUES ($1, $2, $3, 'PENDING')
-        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount,
+                  status AS "status: PaymentStatus",
+                  external_bank_id, failure_reason, expires_at, created_at, updated_at
         "#,
+        merchant_id,
+        amount,
+        currency
     )
-    .bind(merchant_id)
-    .bind(amount)
-    .bind(currency)
     .fetch_one(executor)
     .await
 }
@@ -37,14 +40,17 @@ pub async fn fetch_by_id<'e, E>(
 where
     E: PgExecutor<'e>,
 {
-    sqlx::query_as(
+    sqlx::query_as!(
+        Payment,
         r#"
-        SELECT id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        SELECT id, merchant_id, amount, currency, captured_amount, refunded_amount,
+               status AS "status: PaymentStatus",
+               external_bank_id, failure_reason, expires_at, created_at, updated_at
         FROM payments
         WHERE id = $1
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_optional(executor)
     .await
 }
@@ -55,18 +61,21 @@ pub async fn fetch_in_progress(
     limit: i64,
 ) -> Result<Vec<Payment>, sqlx::Error> {
     // Uses partial index idx_payments_in_progress (updated_at WHERE status IN ('PENDING', 'CAPTURING', 'REFUNDING')).
-    sqlx::query_as(
+    sqlx::query_as!(
+        Payment,
         r#"
-        SELECT id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        SELECT id, merchant_id, amount, currency, captured_amount, refunded_amount,
+               status AS "status: PaymentStatus",
+               external_bank_id, failure_reason, expires_at, created_at, updated_at
         FROM payments
         WHERE status IN ('PENDING', 'CAPTURING', 'REFUNDING')
           AND updated_at <= $1
         ORDER BY updated_at ASC
         LIMIT $2
         "#,
+        cutoff,
+        limit
     )
-    .bind(cutoff)
-    .bind(limit)
     .fetch_all(pool)
     .await
 }
@@ -80,7 +89,8 @@ pub async fn settle_pending_in_tx(
     event_type: &str,
 ) -> Result<Option<Payment>, AppError> {
     // Guard on status = 'PENDING' so concurrent workers/requests cannot settle the same payment twice.
-    let updated: Option<Payment> = sqlx::query_as(
+    let updated = sqlx::query_as!(
+        Payment,
         r#"
         UPDATE payments
         SET status = $1,
@@ -88,13 +98,15 @@ pub async fn settle_pending_in_tx(
             failure_reason = $3,
             updated_at = NOW()
         WHERE id = $4 AND status = 'PENDING'
-        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount,
+                  status AS "status: PaymentStatus",
+                  external_bank_id, failure_reason, expires_at, created_at, updated_at
         "#,
+        status as PaymentStatus,
+        external_bank_id,
+        failure_reason,
+        payment_id
     )
-    .bind(&status)
-    .bind(external_bank_id)
-    .bind(failure_reason)
-    .bind(payment_id)
     .fetch_optional(&mut **tx)
     .await?;
 
@@ -139,15 +151,18 @@ pub async fn begin_capture(
 ) -> Result<(Payment, CaptureRecord), AppError> {
     let mut tx = pool.begin().await?;
 
-    let payment: Payment = sqlx::query_as(
+    let payment = sqlx::query_as!(
+        Payment,
         r#"
-        SELECT id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        SELECT id, merchant_id, amount, currency, captured_amount, refunded_amount,
+               status AS "status: PaymentStatus",
+               external_bank_id, failure_reason, expires_at, created_at, updated_at
         FROM payments
         WHERE id = $1
         FOR UPDATE
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
@@ -171,27 +186,31 @@ pub async fn begin_capture(
         )));
     }
 
-    let updated_payment: Payment = sqlx::query_as(
+    let updated_payment = sqlx::query_as!(
+        Payment,
         r#"
         UPDATE payments
         SET status = 'CAPTURING', updated_at = NOW()
         WHERE id = $1
-        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount,
+                  status AS "status: PaymentStatus",
+                  external_bank_id, failure_reason, expires_at, created_at, updated_at
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_one(&mut *tx)
     .await?;
 
-    let capture: CaptureRecord = sqlx::query_as(
+    let capture = sqlx::query_as!(
+        CaptureRecord,
         r#"
         INSERT INTO captures (payment_id, amount, status)
         VALUES ($1, $2, 'PENDING')
         RETURNING id, payment_id, amount, external_bank_id, status, failure_reason, created_at, updated_at
         "#,
+        payment_id,
+        capture_amount
     )
-    .bind(payment_id)
-    .bind(capture_amount)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -208,7 +227,8 @@ pub async fn complete_capture(
 ) -> Result<Payment, AppError> {
     let mut tx = pool.begin().await?;
 
-    let capture: Option<CaptureRecord> = sqlx::query_as(
+    let capture = sqlx::query_as!(
+        CaptureRecord,
         r#"
         UPDATE captures
         SET status = 'SUCCEEDED',
@@ -217,10 +237,10 @@ pub async fn complete_capture(
         WHERE id = $2 AND payment_id = $3 AND status = 'PENDING'
         RETURNING id, payment_id, amount, external_bank_id, status, failure_reason, created_at, updated_at
         "#,
+        external_bank_id,
+        capture_id,
+        payment_id
     )
-    .bind(external_bank_id)
-    .bind(capture_id)
-    .bind(payment_id)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -230,18 +250,21 @@ pub async fn complete_capture(
         )));
     };
 
-    let updated: Option<Payment> = sqlx::query_as(
+    let updated = sqlx::query_as!(
+        Payment,
         r#"
         UPDATE payments
         SET captured_amount = captured_amount + $1,
             status = 'CAPTURED',
             updated_at = NOW()
         WHERE id = $2 AND status = 'CAPTURING'
-        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount,
+                  status AS "status: PaymentStatus",
+                  external_bank_id, failure_reason, expires_at, created_at, updated_at
         "#,
+        capture.amount,
+        payment_id
     )
-    .bind(capture.amount)
-    .bind(payment_id)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -265,29 +288,32 @@ pub async fn fail_capture(
 ) -> Result<Payment, AppError> {
     let mut tx = pool.begin().await?;
 
-    sqlx::query(
+    sqlx::query!(
         r#"
         UPDATE captures
         SET status = 'FAILED', failure_reason = $1, updated_at = NOW()
         WHERE id = $2 AND payment_id = $3 AND status = 'PENDING'
         "#,
+        reason,
+        capture_id,
+        payment_id
     )
-    .bind(reason)
-    .bind(capture_id)
-    .bind(payment_id)
     .execute(&mut *tx)
     .await?;
 
-    let restored: Payment = sqlx::query_as(
+    let restored = sqlx::query_as!(
+        Payment,
         r#"
         UPDATE payments
         SET status = CASE WHEN captured_amount > 0 THEN 'CAPTURED'::payment_status ELSE 'AUTHORIZED'::payment_status END,
             updated_at = NOW()
         WHERE id = $1 AND status = 'CAPTURING'
-        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount,
+                  status AS "status: PaymentStatus",
+                  external_bank_id, failure_reason, expires_at, created_at, updated_at
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -302,15 +328,18 @@ pub async fn begin_refund(
 ) -> Result<(Payment, RefundRecord), AppError> {
     let mut tx = pool.begin().await?;
 
-    let payment: Payment = sqlx::query_as(
+    let payment = sqlx::query_as!(
+        Payment,
         r#"
-        SELECT id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        SELECT id, merchant_id, amount, currency, captured_amount, refunded_amount,
+               status AS "status: PaymentStatus",
+               external_bank_id, failure_reason, expires_at, created_at, updated_at
         FROM payments
         WHERE id = $1
         FOR UPDATE
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
@@ -330,27 +359,31 @@ pub async fn begin_refund(
         )));
     }
 
-    let updated_payment: Payment = sqlx::query_as(
+    let updated_payment = sqlx::query_as!(
+        Payment,
         r#"
         UPDATE payments
         SET status = 'REFUNDING', updated_at = NOW()
         WHERE id = $1
-        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount,
+                  status AS "status: PaymentStatus",
+                  external_bank_id, failure_reason, expires_at, created_at, updated_at
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_one(&mut *tx)
     .await?;
 
-    let refund: RefundRecord = sqlx::query_as(
+    let refund = sqlx::query_as!(
+        RefundRecord,
         r#"
         INSERT INTO refunds (payment_id, amount, status)
         VALUES ($1, $2, 'PENDING')
         RETURNING id, payment_id, amount, external_bank_id, status, failure_reason, created_at, updated_at
         "#,
+        payment_id,
+        refund_amount
     )
-    .bind(payment_id)
-    .bind(refund_amount)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -371,7 +404,8 @@ pub async fn complete_refund(
         .ok_or_else(|| AppError::NotFound(format!("Payment {payment_id} not found")))?;
     let remaining_captured_before = current.captured_amount - current.refunded_amount;
 
-    let refund: Option<RefundRecord> = sqlx::query_as(
+    let refund = sqlx::query_as!(
+        RefundRecord,
         r#"
         UPDATE refunds
         SET status = 'SUCCEEDED',
@@ -380,10 +414,10 @@ pub async fn complete_refund(
         WHERE id = $2 AND payment_id = $3 AND status = 'PENDING'
         RETURNING id, payment_id, amount, external_bank_id, status, failure_reason, created_at, updated_at
         "#,
+        external_bank_id,
+        refund_id,
+        payment_id
     )
-    .bind(external_bank_id)
-    .bind(refund_id)
-    .bind(payment_id)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -393,7 +427,8 @@ pub async fn complete_refund(
         )));
     };
 
-    let updated: Option<Payment> = sqlx::query_as(
+    let updated = sqlx::query_as!(
+        Payment,
         r#"
         UPDATE payments
         SET refunded_amount = refunded_amount + $1,
@@ -403,11 +438,13 @@ pub async fn complete_refund(
             END,
             updated_at = NOW()
         WHERE id = $2 AND status = 'REFUNDING'
-        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount,
+                  status AS "status: PaymentStatus",
+                  external_bank_id, failure_reason, expires_at, created_at, updated_at
         "#,
+        refund.amount,
+        payment_id
     )
-    .bind(refund.amount)
-    .bind(payment_id)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -438,28 +475,31 @@ pub async fn fail_refund(
 ) -> Result<Payment, AppError> {
     let mut tx = pool.begin().await?;
 
-    sqlx::query(
+    sqlx::query!(
         r#"
         UPDATE refunds
         SET status = 'FAILED', failure_reason = $1, updated_at = NOW()
         WHERE id = $2 AND payment_id = $3 AND status = 'PENDING'
         "#,
+        reason,
+        refund_id,
+        payment_id
     )
-    .bind(reason)
-    .bind(refund_id)
-    .bind(payment_id)
     .execute(&mut *tx)
     .await?;
 
-    let restored: Payment = sqlx::query_as(
+    let restored = sqlx::query_as!(
+        Payment,
         r#"
         UPDATE payments
         SET status = 'CAPTURED', updated_at = NOW()
         WHERE id = $1 AND status = 'REFUNDING'
-        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount,
+                  status AS "status: PaymentStatus",
+                  external_bank_id, failure_reason, expires_at, created_at, updated_at
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -470,15 +510,18 @@ pub async fn fail_refund(
 pub async fn void_authorized_payment(pool: &PgPool, payment_id: Uuid) -> Result<Payment, AppError> {
     let mut tx = pool.begin().await?;
 
-    let updated: Option<Payment> = sqlx::query_as(
+    let updated = sqlx::query_as!(
+        Payment,
         r#"
         UPDATE payments
         SET status = 'VOIDED', updated_at = NOW()
         WHERE id = $1 AND status = 'AUTHORIZED' AND captured_amount = 0
-        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        RETURNING id, merchant_id, amount, currency, captured_amount, refunded_amount,
+                  status AS "status: PaymentStatus",
+                  external_bank_id, failure_reason, expires_at, created_at, updated_at
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -497,7 +540,8 @@ pub async fn void_authorized_payment(pool: &PgPool, payment_id: Uuid) -> Result<
 pub async fn expire_stale_authorizations(pool: &PgPool, limit: i64) -> Result<usize, AppError> {
     let mut tx = pool.begin().await?;
 
-    let expired: Vec<Payment> = sqlx::query_as(
+    let expired = sqlx::query_as!(
+        Payment,
         r#"
         WITH stale AS (
             SELECT id
@@ -515,10 +559,12 @@ pub async fn expire_stale_authorizations(pool: &PgPool, limit: i64) -> Result<us
             updated_at = NOW()
         FROM stale
         WHERE p.id = stale.id
-        RETURNING p.id, p.merchant_id, p.amount, p.currency, p.captured_amount, p.refunded_amount, p.status, p.external_bank_id, p.failure_reason, p.expires_at, p.created_at, p.updated_at
+        RETURNING p.id, p.merchant_id, p.amount, p.currency, p.captured_amount, p.refunded_amount,
+                  p.status AS "status: PaymentStatus",
+                  p.external_bank_id, p.failure_reason, p.expires_at, p.created_at, p.updated_at
         "#,
+        limit
     )
-    .bind(limit)
     .fetch_all(&mut *tx)
     .await?;
 
@@ -535,7 +581,8 @@ pub async fn fetch_pending_capture(
     pool: &PgPool,
     payment_id: Uuid,
 ) -> Result<Option<CaptureRecord>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as!(
+        CaptureRecord,
         r#"
         SELECT id, payment_id, amount, external_bank_id, status, failure_reason, created_at, updated_at
         FROM captures
@@ -543,8 +590,8 @@ pub async fn fetch_pending_capture(
         ORDER BY created_at DESC
         LIMIT 1
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_optional(pool)
     .await
 }
@@ -553,7 +600,8 @@ pub async fn fetch_pending_refund(
     pool: &PgPool,
     payment_id: Uuid,
 ) -> Result<Option<RefundRecord>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as!(
+        RefundRecord,
         r#"
         SELECT id, payment_id, amount, external_bank_id, status, failure_reason, created_at, updated_at
         FROM refunds
@@ -561,8 +609,8 @@ pub async fn fetch_pending_refund(
         ORDER BY created_at DESC
         LIMIT 1
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_optional(pool)
     .await
 }
@@ -571,15 +619,16 @@ pub async fn fetch_captures_by_payment(
     pool: &PgPool,
     payment_id: Uuid,
 ) -> Result<Vec<CaptureRecord>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as!(
+        CaptureRecord,
         r#"
         SELECT id, payment_id, amount, external_bank_id, status, failure_reason, created_at, updated_at
         FROM captures
         WHERE payment_id = $1
         ORDER BY created_at ASC, id ASC
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_all(pool)
     .await
 }
@@ -588,15 +637,16 @@ pub async fn fetch_refunds_by_payment(
     pool: &PgPool,
     payment_id: Uuid,
 ) -> Result<Vec<RefundRecord>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as!(
+        RefundRecord,
         r#"
         SELECT id, payment_id, amount, external_bank_id, status, failure_reason, created_at, updated_at
         FROM refunds
         WHERE payment_id = $1
         ORDER BY created_at ASC, id ASC
         "#,
+        payment_id
     )
-    .bind(payment_id)
     .fetch_all(pool)
     .await
 }
@@ -653,9 +703,12 @@ pub async fn list_payments_cursor(
         None => (None, None),
     };
 
-    let mut rows: Vec<Payment> = sqlx::query_as(
+    let mut rows = sqlx::query_as!(
+        Payment,
         r#"
-        SELECT id, merchant_id, amount, currency, captured_amount, refunded_amount, status, external_bank_id, failure_reason, expires_at, created_at, updated_at
+        SELECT id, merchant_id, amount, currency, captured_amount, refunded_amount,
+               status AS "status: PaymentStatus",
+               external_bank_id, failure_reason, expires_at, created_at, updated_at
         FROM payments
         WHERE ($1::UUID IS NULL OR merchant_id = $1)
           AND ($2::payment_status IS NULL OR status = $2)
@@ -666,12 +719,12 @@ pub async fn list_payments_cursor(
         ORDER BY created_at DESC, id DESC
         LIMIT $5
         "#,
+        merchant_id,
+        status as Option<PaymentStatus>,
+        cursor_ts,
+        cursor_id,
+        fetch_limit
     )
-    .bind(merchant_id)
-    .bind(status)
-    .bind(cursor_ts)
-    .bind(cursor_id)
-    .bind(fetch_limit)
     .fetch_all(pool)
     .await?;
 

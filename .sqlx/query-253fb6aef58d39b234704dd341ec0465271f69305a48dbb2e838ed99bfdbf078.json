@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE outbox_events\n        SET status = 'PENDING',\n            processing_started_at = NULL,\n            last_error = COALESCE(last_error, 'Worker interrupted while processing')\n        WHERE status = 'PROCESSING'\n          AND processing_started_at <= $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "253fb6aef58d39b234704dd341ec0465271f69305a48dbb2e838ed99bfdbf078"
+}

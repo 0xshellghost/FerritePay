@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE accounts\n            SET\n                total_credits = total_credits + $2,\n                total_debits  = total_debits + $3,\n                balance       = balance + $4\n            WHERE id = $1\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "346b3931bcba419e5e4df8488f0bb92c25870bba9e8c8611cf1fc36b2441fd2c"
+}

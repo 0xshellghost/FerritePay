@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE outbox_events\n        SET status = 'DEAD_LETTER',\n            retry_count = $1,\n            processing_started_at = NULL,\n            last_error = $2\n        WHERE id = $3 AND status = 'PROCESSING'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "75643b4810288add3b19197e2c669ad3f43648d1175b1f2d1a2690b966c773af"
+}
