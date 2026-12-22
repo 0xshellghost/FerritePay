@@ -4,10 +4,6 @@ A fault-tolerant payment gateway written in **Rust** (**Axum**, **Tokio**, **SQL
 
 ## Architecture
 
-## Architecture
-
-## Architecture
-
 ```mermaid
 flowchart TD
     node_merchant(["Merchant App"])
@@ -76,7 +72,24 @@ flowchart TD
     click node_paymentdb "[https://github.com/0xshellghost/paymentgateway/blob/main/src/db/payments.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/db/payments.rs)"
     click node_ledger "[https://github.com/0xshellghost/paymentgateway/blob/main/src/db/ledger.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/db/ledger.rs)"
     click node_outboxdb "[https://github.com/0xshellghost/paymentgateway/blob/main/src/db/outbox.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/db/outbox.rs)"
-    click node_reconciliation "[https://github.com/0xshellghost/paymentgateway/blob/main/src/workers/reconciliation.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/workers/reconciliation.rs)
+    click node_reconciliation "[https://github.com/0xshellghost/paymentgateway/blob/main/src/workers/reconciliation.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/workers/reconciliation.rs)"
+    click node_outboxworker "[https://github.com/0xshellghost/paymentgateway/blob/main/src/workers/outbox.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/workers/outbox.rs)"
+
+    %% Styling
+    classDef external fill:#e0e7ff,stroke:#4f46e5,stroke-width:1.5px,color:#312e81
+    classDef gateway fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#172554
+    classDef acquirer fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#78350f
+    classDef db fill:#ffe4e6,stroke:#e11d48,stroke-width:1.5px,color:#881337
+    classDef worker fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#14532d
+    classDef infra fill:#ccfbf1,stroke:#0f766e,stroke-width:1.5px,color:#134e4a
+
+    class node_merchant,node_webhook external
+    class node_router,node_middleware,node_ratelimiter,node_api gateway
+    class node_bankclient,node_breaker acquirer
+    class node_idempotency,node_paymentdb,node_ledger,node_outboxdb db
+    class node_reconciliation,node_outboxworker worker
+    class node_redis,node_bank infra
+```
 
 ## Key Features Implemented
 
@@ -209,9 +222,9 @@ echo "$PAY_JSON" | jq
 PAY_ID=$(echo "$PAY_JSON" | jq -r '.id')
 ```
 
-* Returns **`201 Created`** (`"status": "AUTHORIZED"`).
-* Replaying the same request with `Idempotency-Key: order-1001` returns the cached `201` without charging twice.
-* Reusing `Idempotency-Key: order-1001` with a different payload returns **`422 Unprocessable Entity`**.
+- Returns **`201 Created`** (`"status": "AUTHORIZED"`).
+- Replaying the same request with `Idempotency-Key: order-1001` returns the cached `201` without charging twice.
+- Reusing `Idempotency-Key: order-1001` with a different payload returns **`422 Unprocessable Entity`**.
 
 ### 3. Capture & Inspect Ledger / Balances / Outbox
 
@@ -243,7 +256,7 @@ curl -s "http://localhost:3000/v1/merchants/$MERCHANT_ID/balances" | jq
 
 ## Testing Chaos & Failure Scenarios
 
-* **Simulated Bank Decline (`amount: 66600`):**
+- **Simulated Bank Decline (`amount: 66600`):**
 
   ```bash
   curl -s -X POST http://localhost:3000/v1/payments \
@@ -253,7 +266,7 @@ curl -s "http://localhost:3000/v1/merchants/$MERCHANT_ID/balances" | jq
   # Returns "status": "FAILED" and "failure_reason": "Insufficient funds"
   ```
 
-* **Simulated Timeout + Automatic Reconciliation (`amount: 99900`):**
+- **Simulated Timeout + Automatic Reconciliation (`amount: 99900`):**
 
   ```bash
   TIMEOUT_ID=$(curl -s -X POST http://localhost:3000/v1/payments \
@@ -265,14 +278,14 @@ curl -s "http://localhost:3000/v1/merchants/$MERCHANT_ID/balances" | jq
   # Reconciliation Worker settles it to AUTHORIZED
   ```
 
-* **Simulated Webhook Retries & Dead-Letter:**
+- **Simulated Webhook Retries & Dead-Letter:**
   Register `"webhook_url": "http://localhost:4000/webhooks/fail"` on `PUT /v1/merchants/$MERCHANT_ID/webhook`, trigger a payment, and inspect `retry_count`, `next_retry_at`, `last_error`, and eventual `DEAD_LETTER` via `GET /v1/payments/$PAY_ID/outbox`.
 
 ## Auth, Rate Limiting & Observability
 
-* **Hybrid API Key Auth:** Set static keys via `API_KEYS` (e.g., `API_KEYS=sk_m1:11111111-1111-1111-1111-111111111111,sk_admin`) and/or issue revocable DB-backed hashed keys via `POST /v1/api-keys`. Pass `-H "Authorization: Bearer <token>"` or `-H "X-Api-Key: <token>"` (`401` on invalid/missing key, `403` on cross-merchant/non-admin scope); revocation via `DELETE /v1/api-keys/{id}` invalidates Redis lookup caches immediately.
-* **Sliding-Window Rate Limiting:** Redis Lua `ZSET` sliding-window limiter configured via `RATE_LIMIT_MAX_REQUESTS` (default `60`) and `RATE_LIMIT_WINDOW_SECS` (default `60`); responses include `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset`, returning `429` + `Retry-After` when exceeded.
-* **Prometheus Metrics:** Scrape `GET /metrics` for status-class request counters (`paymentgateway_http_requests_total`), millisecond latency histograms (`paymentgateway_http_request_duration_ms`), rate-limit rejections, and payment/payout action totals.
+- **Hybrid API Key Auth:** Set static keys via `API_KEYS` (e.g., `API_KEYS=sk_m1:11111111-1111-1111-1111-111111111111,sk_admin`) and/or issue revocable DB-backed hashed keys via `POST /v1/api-keys`. Pass `-H "Authorization: Bearer <token>"` or `-H "X-Api-Key: <token>"` (`401` on invalid/missing key, `403` on cross-merchant/non-admin scope); revocation via `DELETE /v1/api-keys/{id}` invalidates Redis lookup caches immediately.
+- **Sliding-Window Rate Limiting:** Redis Lua `ZSET` sliding-window limiter configured via `RATE_LIMIT_MAX_REQUESTS` (default `60`) and `RATE_LIMIT_WINDOW_SECS` (default `60`); responses include `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset`, returning `429` + `Retry-After` when exceeded.
+- **Prometheus Metrics:** Scrape `GET /metrics` for status-class request counters (`paymentgateway_http_requests_total`), millisecond latency histograms (`paymentgateway_http_request_duration_ms`), rate-limit rejections, and payment/payout action totals.
 
 ## Running Tests & CI
 
