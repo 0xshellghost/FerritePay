@@ -57,6 +57,12 @@ async fn main() {
     let outbox_handle = tokio::spawn(workers::outbox::run(
         pool.clone(),
         workers::outbox::OutboxConfig::from_env(),
+        shutdown_rx.clone(),
+    ));
+
+    let retention_handle = tokio::spawn(workers::retention::run(
+        pool.clone(),
+        workers::retention::RetentionConfig::from_env(),
         shutdown_rx,
     ));
 
@@ -92,5 +98,8 @@ async fn main() {
     }
     if let Err(e) = outbox_handle.await {
         tracing::error!("Outbox worker failed on shutdown: {e:?}");
+    }
+    if let Err(e) = retention_handle.await {
+        tracing::error!("Retention worker failed on shutdown: {e:?}");
     }
 }
