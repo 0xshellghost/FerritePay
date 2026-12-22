@@ -1,6 +1,7 @@
 pub mod api;
 pub mod db;
 pub mod domain;
+pub mod metrics;
 pub mod middleware;
 pub mod providers;
 pub mod rate_limit;
@@ -9,10 +10,12 @@ pub mod workers;
 use axum::{
     Json, Router,
     extract::State,
-    http::StatusCode,
-    middleware::{from_fn, from_fn_with_state},
+    http::{HeaderValue, StatusCode, header::CONTENT_TYPE},
+    middleware::from_fn_with_state,
+    response::IntoResponse,
     routing::{delete, get, post, put},
 };
+use metrics::MetricsRegistry;
 use middleware::AuthConfig;
 use providers::AcquirerRouter;
 use rate_limit::RateLimiter;
@@ -27,6 +30,7 @@ pub struct AppState {
     pub rate_limiter: RateLimiter,
     pub auth_config: AuthConfig,
     pub platform_fee_bps: i64,
+    pub metrics: MetricsRegistry,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -76,14 +80,27 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_check))
         .route("/ready", get(readiness_check))
+        .route("/metrics", get(prometheus_metrics))
         .route("/v1/webhooks/bank", post(api::handle_bank_webhook))
         .merge(v1_routes)
-        .layer(from_fn(middleware::request_tracing))
+        .layer(from_fn_with_state(
+            state.clone(),
+            middleware::request_tracing,
+        ))
         .with_state(state)
 }
 
 async fn health_check() -> Json<Value> {
     Json(json!({ "status": "ok", "service": "PaymentGateway" }))
+}
+
+async fn prometheus_metrics(State(state): State<AppState>) -> impl IntoResponse {
+    let mut resp = state.metrics.render_prometheus().into_response();
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp
 }
 
 async fn readiness_check(State(state): State<AppState>) -> (StatusCode, Json<Value>) {

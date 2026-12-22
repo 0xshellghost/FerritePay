@@ -202,6 +202,7 @@ pub async fn rate_limit_requests(
             reset_epoch_secs,
         } => {
             use axum::response::IntoResponse;
+            state.metrics.inc_rate_limit_exceeded();
             let mut resp = AppError::RateLimited {
                 message: "Too many requests; please retry later".into(),
                 retry_after_secs,
@@ -215,7 +216,7 @@ pub async fn rate_limit_requests(
     }
 }
 
-pub async fn request_tracing(req: Request, next: Next) -> Response {
+pub async fn request_tracing(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let request_id = req
         .headers()
         .get("X-Request-Id")
@@ -232,6 +233,9 @@ pub async fn request_tracing(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let status = resp.status();
     let latency_ms = start.elapsed().as_millis();
+    state
+        .metrics
+        .observe_http(status.as_u16(), latency_ms as u64);
 
     tracing::info!(
         request_id = %request_id,

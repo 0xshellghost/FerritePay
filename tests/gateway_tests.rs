@@ -11,6 +11,7 @@ use paymentgateway::{
         AccountBalance, CaptureRecord, LedgerEntry, OutboxEvent, OutboxStatus, Payment,
         PaymentStatus, PaymentsPage, Payout, PayoutStatus, RefundRecord,
     },
+    metrics::MetricsRegistry,
     middleware::AuthConfig,
     providers::{AcquirerRouter, CircuitBreakerConfig, MockBankClient},
     rate_limit::RateLimiter,
@@ -62,6 +63,7 @@ fn lazy_state_with_bank_secret(
         rate_limiter: RateLimiter::disabled(),
         auth_config,
         platform_fee_bps: 200,
+        metrics: MetricsRegistry::new(),
     }
 }
 
@@ -421,6 +423,52 @@ async fn payments_cursor_and_outbox_operator_rbac_and_validation() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn metrics_endpoint_exposes_prometheus_counters_and_histograms() {
+    let (base_url, handle) = spawn_app(build_router(lazy_state(
+        AuthConfig::default(),
+        "http://127.0.0.1:4000".into(),
+    )))
+    .await;
+
+    let client = reqwest::Client::new();
+    let health = client
+        .get(format!("{base_url}/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    let ready = client
+        .get(format!("{base_url}/ready"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let metrics = client
+        .get(format!("{base_url}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metrics.status(), StatusCode::OK);
+    let content_type = metrics
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(content_type.contains("text/plain; version=0.0.4"));
+
+    let body = metrics.text().await.unwrap();
+    assert!(body.contains("paymentgateway_http_requests_total{status=\"2xx\"} 1"));
+    assert!(body.contains("paymentgateway_http_requests_total{status=\"5xx\"} 1"));
+    assert!(body.contains("paymentgateway_http_request_duration_ms_count 2"));
+
+    handle.abort();
+}
+
 async fn setup_live_pool() -> sqlx::PgPool {
     dotenvy::dotenv().ok();
     let db_url = std::env::var("DATABASE_URL")
@@ -493,6 +541,7 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
         rate_limiter: RateLimiter::disabled(),
         auth_config: AuthConfig::default(),
         platform_fee_bps: 200,
+        metrics: MetricsRegistry::new(),
     };
     let (gw_url, gw_handle) = spawn_app(build_router(state)).await;
 
@@ -810,6 +859,7 @@ async fn e2e_reconciliation_and_outbox_delivery_and_dead_letter() {
         rate_limiter: RateLimiter::disabled(),
         auth_config: AuthConfig::default(),
         platform_fee_bps: 200,
+        metrics: MetricsRegistry::new(),
     };
     let (gw_url, gw_handle) = spawn_app(build_router(state)).await;
     let client = reqwest::Client::new();

@@ -1,5 +1,6 @@
 use paymentgateway::{
     AppState, build_router, db,
+    metrics::MetricsRegistry,
     middleware::AuthConfig,
     providers::AcquirerRouter,
     rate_limit::{RateLimitConfig, RateLimiter},
@@ -87,6 +88,7 @@ async fn main() {
         rate_limiter,
         auth_config,
         platform_fee_bps,
+        metrics: MetricsRegistry::new(),
     };
 
     let app = build_router(state);

@@ -150,18 +150,21 @@ pub async fn create_payment(
     let mut tx = state.pool.begin().await?;
 
     let (http_status, final_payment): (StatusCode, Payment) = match outcome {
-        BankOutcome::Authorized { bank_tx_id } => (
-            StatusCode::CREATED,
-            settle_or_fetch(
-                &mut tx,
-                pending_payment,
-                PaymentStatus::Authorized,
-                Some(&bank_tx_id),
-                None,
-                "payment.authorized",
+        BankOutcome::Authorized { bank_tx_id } => {
+            state.metrics.inc_payment_authorized();
+            (
+                StatusCode::CREATED,
+                settle_or_fetch(
+                    &mut tx,
+                    pending_payment,
+                    PaymentStatus::Authorized,
+                    Some(&bank_tx_id),
+                    None,
+                    "payment.authorized",
+                )
+                .await?,
             )
-            .await?,
-        ),
+        }
         BankOutcome::Declined { bank_tx_id, reason } => (
             StatusCode::CREATED,
             settle_or_fetch(
@@ -196,6 +199,7 @@ pub async fn create_payment(
         | BankOutcome::Voided {
             bank_tx_id: err_msg,
         } => {
+            state.metrics.inc_payment_pending();
             tracing::warn!(
                 "Bank timeout/unexpected response for payment {}: {}. Leaving in PENDING for reconciliation.",
                 pending_payment.id,
@@ -425,6 +429,7 @@ pub async fn capture_payment(
                 state.platform_fee_bps,
             )
             .await?;
+            state.metrics.inc_payment_captured();
             let json = save_action_idempotency(
                 &state.pool,
                 existing.merchant_id,
@@ -523,6 +528,7 @@ pub async fn refund_payment(
                 Some(&bank_tx_id),
             )
             .await?;
+            state.metrics.inc_payment_refunded();
             let json = save_action_idempotency(
                 &state.pool,
                 existing.merchant_id,
@@ -582,6 +588,7 @@ pub async fn void_payment(
     }
 
     let voided = db::payments::void_authorized_payment(&state.pool, payment_id).await?;
+    state.metrics.inc_payment_voided();
     Ok(Json(voided))
 }
 
@@ -709,6 +716,7 @@ pub async fn create_merchant_payout(
     .await?;
 
     tx.commit().await?;
+    state.metrics.inc_payout_created();
     Ok((StatusCode::CREATED, Json(response_json)))
 }
 
@@ -784,6 +792,7 @@ pub async fn handle_bank_webhook(
     if !workers::outbox::verify_webhook_signature(secret, sig_header, &body, now_secs, 300) {
         return Err(AppError::Unauthorized("Invalid X-Bank-Signature".into()));
     }
+    state.metrics.inc_bank_webhook_verified();
 
     let payload: BankWebhookPayload = serde_json::from_slice(&body)
         .map_err(|e| AppError::Validation(format!("Invalid bank webhook JSON: {e}")))?;
