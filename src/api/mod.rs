@@ -370,6 +370,31 @@ async fn save_action_idempotency(
     Ok(Json(json))
 }
 
+async fn save_action_client_error(
+    pool: &sqlx::PgPool,
+    merchant_id: Uuid,
+    scoped_key: Option<&str>,
+    err: &AppError,
+) {
+    let status = err.http_status();
+    if !status.is_client_error() {
+        return;
+    }
+    let Some(key) = scoped_key else {
+        return;
+    };
+    let msg = serde_json::json!({ "error": err.to_string() });
+    if let Err(save_err) =
+        db::idempotency::save_response(pool, merchant_id, key, status.as_u16() as i16, &msg).await
+    {
+        tracing::warn!(
+            "Failed to cache idempotent error response for key {}: {:?}",
+            key,
+            save_err
+        );
+    }
+}
+
 pub async fn capture_payment(
     State(state): State<AppState>,
     principal: Option<Extension<AuthPrincipal>>,
@@ -400,17 +425,13 @@ pub async fn capture_payment(
         match db::payments::begin_capture(&state.pool, payment_id, requested_amount).await {
             Ok(pair) => pair,
             Err(err) => {
-                if let Some(key) = &scoped_key {
-                    let msg = serde_json::json!({ "error": err.to_string() });
-                    let _ = db::idempotency::save_response(
-                        &state.pool,
-                        existing.merchant_id,
-                        key,
-                        StatusCode::CONFLICT.as_u16() as i16,
-                        &msg,
-                    )
-                    .await;
-                }
+                save_action_client_error(
+                    &state.pool,
+                    existing.merchant_id,
+                    scoped_key.as_deref(),
+                    &err,
+                )
+                .await;
                 return Err(err);
             }
         };
@@ -500,17 +521,13 @@ pub async fn refund_payment(
         match db::payments::begin_refund(&state.pool, payment_id, requested_amount).await {
             Ok(pair) => pair,
             Err(err) => {
-                if let Some(key) = &scoped_key {
-                    let msg = serde_json::json!({ "error": err.to_string() });
-                    let _ = db::idempotency::save_response(
-                        &state.pool,
-                        existing.merchant_id,
-                        key,
-                        StatusCode::CONFLICT.as_u16() as i16,
-                        &msg,
-                    )
-                    .await;
-                }
+                save_action_client_error(
+                    &state.pool,
+                    existing.merchant_id,
+                    scoped_key.as_deref(),
+                    &err,
+                )
+                .await;
                 return Err(err);
             }
         };
@@ -838,6 +855,31 @@ pub struct LimitQuery {
     pub limit: Option<i64>,
 }
 
+async fn record_audit(
+    pool: &sqlx::PgPool,
+    principal: Option<&AuthPrincipal>,
+    action: &str,
+    resource_id: Option<Uuid>,
+    metadata: Value,
+) {
+    if let Err(err) = db::auth::insert_audit_log(
+        pool,
+        &actor_key_id(principal),
+        action,
+        resource_id,
+        metadata,
+    )
+    .await
+    {
+        tracing::warn!(
+            "Failed to record audit log '{}' for resource {:?}: {:?}",
+            action,
+            resource_id,
+            err
+        );
+    }
+}
+
 pub async fn create_api_key(
     State(state): State<AppState>,
     principal: Option<Extension<AuthPrincipal>>,
@@ -856,9 +898,9 @@ pub async fn create_api_key(
     }
 
     let created = db::auth::create_api_key(&state.pool, &name, req.merchant_id).await?;
-    let _ = db::auth::insert_audit_log(
+    record_audit(
         &state.pool,
-        &actor_key_id(principal.as_deref()),
+        principal.as_deref(),
         "api_key.created",
         Some(created.key.id),
         json!({ "name": created.key.name, "merchant_id": created.key.merchant_id }),
@@ -886,9 +928,9 @@ pub async fn revoke_api_key(
     let (summary, key_hash) =
         db::auth::revoke_api_key(&state.pool, key_id, caller_merchant).await?;
     state.rate_limiter.evict_cached_auth_key(&key_hash).await;
-    let _ = db::auth::insert_audit_log(
+    record_audit(
         &state.pool,
-        &actor_key_id(principal.as_deref()),
+        principal.as_deref(),
         "api_key.revoked",
         Some(summary.id),
         json!({ "merchant_id": summary.merchant_id }),
@@ -976,9 +1018,9 @@ pub async fn replay_outbox_event(
 ) -> Result<Json<OutboxEvent>, AppError> {
     ensure_admin_access(principal.as_deref())?;
     let replayed = db::outbox::replay_dead_letter_event(&state.pool, event_id).await?;
-    let _ = db::auth::insert_audit_log(
+    record_audit(
         &state.pool,
-        &actor_key_id(principal.as_deref()),
+        principal.as_deref(),
         "outbox.replayed",
         Some(replayed.id),
         json!({ "payment_id": replayed.payment_id, "event_type": replayed.event_type }),
@@ -1067,6 +1109,19 @@ mod tests {
         .into_response();
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(limited.headers().get("retry-after").unwrap(), "42");
+
+        assert_eq!(
+            AppError::Validation("bad amount".into()).http_status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            AppError::Conflict("already captured".into()).http_status(),
+            StatusCode::CONFLICT
+        );
+        let ser_err = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let internal = AppError::Serialization(ser_err).http_status();
+        assert_eq!(internal, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!internal.is_client_error());
     }
 
     #[test]

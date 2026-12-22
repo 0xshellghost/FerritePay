@@ -33,15 +33,6 @@ use std::{
 };
 use uuid::Uuid;
 
-async fn spawn_app(app: Router) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    (format!("http://{addr}"), handle)
-}
-
 fn lazy_state_with_bank_secret(
     auth_config: AuthConfig,
     bank_url: String,
@@ -75,7 +66,7 @@ fn lazy_state(auth_config: AuthConfig, bank_url: String) -> AppState {
 
 #[tokio::test]
 async fn health_returns_ok_and_sets_request_id() {
-    let (base_url, handle) = spawn_app(build_router(lazy_state(
+    let (base_url, handle) = common::spawn_app(build_router(lazy_state(
         AuthConfig::default(),
         "http://127.0.0.1:4000".into(),
     )))
@@ -114,7 +105,7 @@ async fn health_returns_ok_and_sets_request_id() {
 
 #[tokio::test]
 async fn ready_returns_503_when_dependencies_are_down() {
-    let (base_url, handle) = spawn_app(build_router(lazy_state(
+    let (base_url, handle) = common::spawn_app(build_router(lazy_state(
         AuthConfig::default(),
         "http://127.0.0.1:4000".into(),
     )))
@@ -137,7 +128,7 @@ async fn auth_middleware_enforces_401_and_403_before_database() {
     let m1 = Uuid::new_v4();
     let m2 = Uuid::new_v4();
     let auth = AuthConfig::parse(&format!("sk_m1:{m1}"));
-    let (base_url, handle) = spawn_app(build_router(lazy_state(
+    let (base_url, handle) = common::spawn_app(build_router(lazy_state(
         auth,
         "http://127.0.0.1:4000".into(),
     )))
@@ -187,7 +178,7 @@ async fn auth_middleware_enforces_401_and_403_before_database() {
 
 #[tokio::test]
 async fn capture_and_refund_reject_invalid_json_or_non_positive_amount() {
-    let (base_url, handle) = spawn_app(build_router(lazy_state(
+    let (base_url, handle) = common::spawn_app(build_router(lazy_state(
         AuthConfig::default(),
         "http://127.0.0.1:4000".into(),
     )))
@@ -222,7 +213,7 @@ async fn payout_requires_idempotency_key_and_valid_payload() {
     let m1 = Uuid::new_v4();
     let m2 = Uuid::new_v4();
     let auth = AuthConfig::parse(&format!("sk_m1:{m1}"));
-    let (base_url, handle) = spawn_app(build_router(lazy_state(
+    let (base_url, handle) = common::spawn_app(build_router(lazy_state(
         auth,
         "http://127.0.0.1:4000".into(),
     )))
@@ -264,7 +255,7 @@ async fn payout_requires_idempotency_key_and_valid_payload() {
 
 #[tokio::test]
 async fn bank_webhook_rejects_missing_or_invalid_signature() {
-    let (base_url, handle) = spawn_app(build_router(lazy_state_with_bank_secret(
+    let (base_url, handle) = common::spawn_app(build_router(lazy_state_with_bank_secret(
         AuthConfig::default(),
         "http://127.0.0.1:4000".into(),
         Some("whsec_bank_secret".into()),
@@ -320,7 +311,7 @@ async fn api_key_and_audit_endpoints_enforce_rbac_and_validation() {
     let m1 = Uuid::new_v4();
     let m2 = Uuid::new_v4();
     let auth = AuthConfig::parse(&format!("sk_admin, sk_m1:{m1}"));
-    let (base_url, handle) = spawn_app(build_router(lazy_state(
+    let (base_url, handle) = common::spawn_app(build_router(lazy_state(
         auth,
         "http://127.0.0.1:4000".into(),
     )))
@@ -371,7 +362,7 @@ async fn payments_cursor_and_outbox_operator_rbac_and_validation() {
     let m1 = Uuid::new_v4();
     let m2 = Uuid::new_v4();
     let auth = AuthConfig::parse(&format!("sk_admin, sk_m1:{m1}"));
-    let (base_url, handle) = spawn_app(build_router(lazy_state(
+    let (base_url, handle) = common::spawn_app(build_router(lazy_state(
         auth,
         "http://127.0.0.1:4000".into(),
     )))
@@ -416,7 +407,7 @@ async fn payments_cursor_and_outbox_operator_rbac_and_validation() {
 
 #[tokio::test]
 async fn metrics_endpoint_exposes_prometheus_counters_and_histograms() {
-    let (base_url, handle) = spawn_app(build_router(lazy_state(
+    let (base_url, handle) = common::spawn_app(build_router(lazy_state(
         AuthConfig::default(),
         "http://127.0.0.1:4000".into(),
     )))
@@ -514,7 +505,7 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
                 }))
             }),
         );
-    let (bank_url, bank_handle) = spawn_app(bank_app).await;
+    let (bank_url, bank_handle) = common::spawn_app(bank_app).await;
 
     let state = AppState {
         pool: pool.clone(),
@@ -525,7 +516,7 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
         platform_fee_bps: 200,
         metrics: MetricsRegistry::new(),
     };
-    let (gw_url, gw_handle) = spawn_app(build_router(state)).await;
+    let (gw_url, gw_handle) = common::spawn_app(build_router(state)).await;
 
     let client = reqwest::Client::new();
     let merchant_id = Uuid::new_v4();
@@ -823,7 +814,7 @@ async fn e2e_reconciliation_and_outbox_delivery_and_dead_letter() {
                 }
             }),
         );
-    let (mock_url, mock_handle) = spawn_app(mock_app).await;
+    let (mock_url, mock_handle) = common::spawn_app(mock_app).await;
 
     let bank_client = AcquirerRouter::from(MockBankClient::new(mock_url.clone()));
     let state = AppState {
@@ -835,7 +826,7 @@ async fn e2e_reconciliation_and_outbox_delivery_and_dead_letter() {
         platform_fee_bps: 200,
         metrics: MetricsRegistry::new(),
     };
-    let (gw_url, gw_handle) = spawn_app(build_router(state)).await;
+    let (gw_url, gw_handle) = common::spawn_app(build_router(state)).await;
     let client = reqwest::Client::new();
 
     let merchant_ok = Uuid::new_v4();

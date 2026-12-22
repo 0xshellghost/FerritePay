@@ -21,15 +21,6 @@ use std::{
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-async fn spawn_app(app: Router) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    (format!("http://{addr}"), handle)
-}
-
 #[tokio::test]
 async fn concurrent_router_failover_and_metrics_stay_consistent() {
     let primary_app = Router::new().route(
@@ -71,8 +62,8 @@ async fn concurrent_router_failover_and_metrics_stay_consistent() {
             }),
         );
 
-    let (p_url, p_handle) = spawn_app(primary_app).await;
-    let (s_url, s_handle) = spawn_app(secondary_app).await;
+    let (p_url, p_handle) = common::spawn_app(primary_app).await;
+    let (s_url, s_handle) = common::spawn_app(secondary_app).await;
 
     let router = AcquirerRouter::with_providers(vec![
         Arc::new(MockBankClient::named_with_circuit_breaker(
@@ -124,7 +115,7 @@ async fn concurrent_router_failover_and_metrics_stay_consistent() {
         platform_fee_bps: 200,
         metrics: metrics.clone(),
     };
-    let (gw_url, gw_handle) = spawn_app(build_router(state)).await;
+    let (gw_url, gw_handle) = common::spawn_app(build_router(state)).await;
 
     let client = reqwest::Client::new();
     let mut http_set = JoinSet::new();
@@ -183,7 +174,7 @@ async fn stress_concurrent_idempotency_captures_payouts_and_ledger_invariant() {
                 }))
             }),
         );
-    let (bank_url, bank_handle) = spawn_app(bank_app).await;
+    let (bank_url, bank_handle) = common::spawn_app(bank_app).await;
 
     let state = AppState {
         pool: pool.clone(),
@@ -194,7 +185,7 @@ async fn stress_concurrent_idempotency_captures_payouts_and_ledger_invariant() {
         platform_fee_bps: 200,
         metrics: MetricsRegistry::new(),
     };
-    let (gw_url, gw_handle) = spawn_app(build_router(state)).await;
+    let (gw_url, gw_handle) = common::spawn_app(build_router(state)).await;
     let client = reqwest::Client::new();
 
     // 16-way collision on the same key must only create one payment

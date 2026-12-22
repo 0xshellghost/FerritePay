@@ -1,3 +1,4 @@
+use chrono::Utc;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -13,8 +14,6 @@ pub struct DbApiKeyRecord {
     pub merchant_id: Option<Uuid>,
     pub revoked_at: Option<chrono::DateTime<Utc>>,
 }
-
-use chrono::Utc;
 
 pub fn hash_api_token(raw_token: &str) -> String {
     hex::encode(Sha256::digest(raw_token.as_bytes()))

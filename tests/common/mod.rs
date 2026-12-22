@@ -84,3 +84,12 @@ pub async fn setup_test_pool(max_connections: u32) -> PgPool {
 
     pool
 }
+
+pub async fn spawn_app(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), handle)
+}

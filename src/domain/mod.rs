@@ -242,48 +242,50 @@ pub enum AppError {
     Serialization(#[from] serde_json::Error),
 }
 
+impl AppError {
+    pub fn http_status(&self) -> StatusCode {
+        match self {
+            AppError::MissingHeader(_) | AppError::Validation(_) => StatusCode::BAD_REQUEST,
+            AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            AppError::Forbidden(_) => StatusCode::FORBIDDEN,
+            AppError::NotFound(_) => StatusCode::NOT_FOUND,
+            AppError::Conflict(_) => StatusCode::CONFLICT,
+            AppError::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            AppError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+            AppError::BadGateway(_) => StatusCode::BAD_GATEWAY,
+            AppError::Database(_) | AppError::Redis(_) | AppError::Serialization(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+    }
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        let status = self.http_status();
         let mut retry_after: Option<u64> = None;
 
-        let (status, message) = match &self {
-            AppError::MissingHeader(_) | AppError::Validation(_) => {
-                (StatusCode::BAD_REQUEST, self.to_string())
-            }
-            AppError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, self.to_string()),
-            AppError::Forbidden(_) => (StatusCode::FORBIDDEN, self.to_string()),
-            AppError::NotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
-            AppError::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),
-            AppError::Unprocessable(_) => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
+        let message = match &self {
             AppError::RateLimited {
                 message,
                 retry_after_secs,
             } => {
                 retry_after = Some(*retry_after_secs);
-                (StatusCode::TOO_MANY_REQUESTS, message.clone())
+                message.clone()
             }
-            AppError::BadGateway(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             AppError::Database(e) => {
                 tracing::error!("DB error: {:?}", e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Internal server error".into(),
-                )
+                "Internal server error".into()
             }
             AppError::Redis(e) => {
                 tracing::error!("Redis error: {:?}", e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Internal server error".into(),
-                )
+                "Internal server error".into()
             }
             AppError::Serialization(e) => {
                 tracing::error!("Serialization error: {:?}", e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Internal server error".into(),
-                )
+                "Internal server error".into()
             }
+            _ => self.to_string(),
         };
 
         let mut resp = (status, Json(json!({ "error": message }))).into_response();
