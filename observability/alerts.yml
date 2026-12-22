@@ -1,16 +1,16 @@
 groups:
   - name: paymentgateway.rules
     rules:
-      - alert: PaymentGatewayDown
+      - alert: FerritePayDown
         expr: up{job=~"paymentgateway-.*"} == 0
         for: 1m
         labels:
           severity: critical
         annotations:
-          summary: "PaymentGateway target is down ({{ $labels.instance }})"
+          summary: "FerritePay target is down ({{ $labels.instance }})"
           description: "Prometheus failed to scrape /metrics for more than 1 minute."
 
-      - alert: PaymentGatewayHigh5xxRate
+      - alert: FerritePayHigh5xxRate
         expr: |
           sum(rate(paymentgateway_http_requests_total{status="5xx"}[2m]))
           /
@@ -19,10 +19,10 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "PaymentGateway 5xx error rate above 5%"
+          summary: "FerritePay 5xx error rate above 5%"
           description: "More than 5% of HTTP requests returned 5xx over the last 2 minutes."
 
-      - alert: PaymentGatewayHighLatencyP99
+      - alert: FerritePayHighLatencyP99
         expr: |
           histogram_quantile(
             0.99,
@@ -32,10 +32,10 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "PaymentGateway p99 latency exceeds 500ms"
+          summary: "FerritePay p99 latency exceeds 500ms"
           description: "Estimated p99 HTTP latency has stayed above 500ms for 2 minutes."
 
-      - alert: PaymentGatewayRateLimitSpike
+      - alert: FerritePayRateLimitSpike
         expr: rate(paymentgateway_rate_limit_exceeded_total[2m]) > 5
         for: 1m
         labels:

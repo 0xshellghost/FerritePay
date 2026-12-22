@@ -1,6 +1,8 @@
-# PaymentGateway (`paygate`)
+# FerritePay
 
-A fault-tolerant payment gateway written in **Rust** (**Axum**, **Tokio**, **SQLx / PostgreSQL**, **Redis**) featuring two-phase idempotent state transitions, partial captures/refunds/voids, materialized double-entry ledger bookkeeping with PostgreSQL deferred zero-sum constraints, multi-acquirer circuit-breaker failover, background reconciliation & retention workers, a transactional outbox with dead-letter replay, revocable hashed API keys, Redis sliding-window rate limiting, and Prometheus observability.
+*Fault-tolerant payment orchestration and double-entry ledger in Rust.*
+
+**FerritePay** is a self-hostable payment gateway written in **Rust** (**Axum**, **Tokio**, **SQLx / PostgreSQL**, **Redis**) featuring two-phase idempotent state transitions, partial captures/refunds/voids, materialized double-entry ledger bookkeeping with PostgreSQL deferred zero-sum constraints, multi-acquirer circuit-breaker failover, background reconciliation & retention workers, a transactional outbox with dead-letter replay, revocable hashed API keys, Redis sliding-window rate limiting, and Prometheus observability.
 
 ## Architecture
 
@@ -159,7 +161,7 @@ cp .env.example .env
 
 Migrations in [`migrations/`](migrations) apply automatically when `paymentgateway` starts.
 
-### 3. Run Mock Bank & Payment Gateway
+### 3. Run Mock Bank & FerritePay
 
 Terminal 1 (Mock Bank on `:4000`, includes deterministic chaos triggers & webhook test sinks):
 
@@ -167,7 +169,7 @@ Terminal 1 (Mock Bank on `:4000`, includes deterministic chaos triggers & webhoo
 cargo run --bin mock_bank
 ```
 
-Terminal 2 (Payment Gateway on `:3000`):
+Terminal 2 (FerritePay on `:3000`):
 
 ```bash
 cargo run --bin paymentgateway

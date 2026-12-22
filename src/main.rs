@@ -97,7 +97,7 @@ async fn main() {
     let addr = format!("0.0.0.0:{}", port);
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
 
-    tracing::info!("PaymentGateway listening on http://{}", addr);
+    tracing::info!("FerritePay listening on http://{}", addr);
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

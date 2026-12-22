@@ -1,9 +1,9 @@
 apiVersion: 1
 
 providers:
-  - name: PaymentGateway
+  - name: FerritePay
     orgId: 1
-    folder: PaymentGateway
+    folder: FerritePay
     type: file
     disableDeletion: false
     updateIntervalSeconds: 30

@@ -91,7 +91,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn health_check() -> Json<Value> {
-    Json(json!({ "status": "ok", "service": "PaymentGateway" }))
+    Json(json!({ "status": "ok", "service": "FerritePay" }))
 }
 
 async fn prometheus_metrics(State(state): State<AppState>) -> impl IntoResponse {
