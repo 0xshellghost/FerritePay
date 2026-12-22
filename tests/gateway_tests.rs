@@ -1,3 +1,5 @@
+mod common;
+
 use axum::{
     Json, Router,
     body::Bytes,
@@ -470,16 +472,7 @@ async fn metrics_endpoint_exposes_prometheus_counters_and_histograms() {
 }
 
 async fn setup_live_pool() -> sqlx::PgPool {
-    dotenvy::dotenv().ok();
-    let db_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/paymentgateway".into());
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(&db_url)
-        .await
-        .expect("Postgres must be running for ignored e2e tests");
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-    pool
+    common::setup_test_pool(5).await
 }
 
 #[tokio::test]

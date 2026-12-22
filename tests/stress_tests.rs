@@ -1,3 +1,5 @@
+mod common;
+
 use axum::{Json, Router, http::StatusCode, routing::post};
 use paymentgateway::{
     AppState, build_router,
@@ -160,15 +162,7 @@ async fn concurrent_router_failover_and_metrics_stay_consistent() {
 #[tokio::test]
 #[ignore = "requires running PostgreSQL (docker compose up -d)"]
 async fn stress_concurrent_idempotency_captures_payouts_and_ledger_invariant() {
-    dotenvy::dotenv().ok();
-    let db_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/paymentgateway".into());
-    let pool = PgPoolOptions::new()
-        .max_connections(20)
-        .connect(&db_url)
-        .await
-        .expect("Postgres must be running for ignored stress tests");
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let pool = common::setup_test_pool(20).await;
 
     let bank_app = Router::new()
         .route(
