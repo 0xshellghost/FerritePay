@@ -216,6 +216,38 @@ pub async fn rate_limit_requests(
     }
 }
 
+fn is_valid_hex_nonzero(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len
+        && s.bytes().all(|b| b.is_ascii_hexdigit())
+        && s.bytes().any(|b| b != b'0')
+}
+
+/// Parses a W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`) or generates
+/// a fresh trace context, returning `(trace_id, span_id, response_traceparent)`.
+pub fn parse_or_create_traceparent(raw: Option<&str>) -> (String, String, String) {
+    let span_id = Uuid::new_v4().simple().to_string()[..16].to_string();
+
+    if let Some(header) = raw.map(str::trim) {
+        let parts: Vec<&str> = header.split('-').collect();
+        if parts.len() == 4
+            && parts[0] == "00"
+            && is_valid_hex_nonzero(parts[1], 32)
+            && is_valid_hex_nonzero(parts[2], 16)
+            && parts[3].len() == 2
+            && parts[3].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let trace_id = parts[1].to_ascii_lowercase();
+            let flags = parts[3].to_ascii_lowercase();
+            let tp = format!("00-{trace_id}-{span_id}-{flags}");
+            return (trace_id, span_id, tp);
+        }
+    }
+
+    let trace_id = Uuid::new_v4().simple().to_string();
+    let tp = format!("00-{trace_id}-{span_id}-01");
+    (trace_id, span_id, tp)
+}
+
 pub async fn request_tracing(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let request_id = req
         .headers()
@@ -225,6 +257,12 @@ pub async fn request_tracing(State(state): State<AppState>, req: Request, next: 
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let (trace_id, span_id, traceparent) = parse_or_create_traceparent(
+        req.headers()
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok()),
+    );
 
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -239,6 +277,8 @@ pub async fn request_tracing(State(state): State<AppState>, req: Request, next: 
 
     tracing::info!(
         request_id = %request_id,
+        trace_id = %trace_id,
+        span_id = %span_id,
         method = %method,
         path = %path,
         status = status.as_u16(),
@@ -248,6 +288,9 @@ pub async fn request_tracing(State(state): State<AppState>, req: Request, next: 
 
     if let Ok(val) = HeaderValue::from_str(&request_id) {
         resp.headers_mut().insert("X-Request-Id", val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&traceparent) {
+        resp.headers_mut().insert("traceparent", val);
     }
 
     resp
@@ -316,5 +359,20 @@ mod tests {
 
         assert!(cfg.verify("bad").is_none());
         assert!(!AuthConfig::parse("   ").is_enabled());
+    }
+
+    #[test]
+    fn parses_and_generates_w3c_traceparent() {
+        let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let (trace_id, span_id, header) = parse_or_create_traceparent(Some(valid));
+        assert_eq!(trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(span_id.len(), 16);
+        assert_eq!(header, format!("00-{trace_id}-{span_id}-01"));
+
+        let (gen_trace, gen_span, gen_header) = parse_or_create_traceparent(Some("invalid"));
+        assert_eq!(gen_trace.len(), 32);
+        assert_eq!(gen_span.len(), 16);
+        assert!(gen_header.starts_with("00-"));
+        assert!(gen_header.ends_with("-01"));
     }
 }

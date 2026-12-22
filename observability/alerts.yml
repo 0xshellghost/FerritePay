@@ -1,0 +1,45 @@
+groups:
+  - name: paymentgateway.rules
+    rules:
+      - alert: PaymentGatewayDown
+        expr: up{job=~"paymentgateway-.*"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PaymentGateway target is down ({{ $labels.instance }})"
+          description: "Prometheus failed to scrape /metrics for more than 1 minute."
+
+      - alert: PaymentGatewayHigh5xxRate
+        expr: |
+          sum(rate(paymentgateway_http_requests_total{status="5xx"}[2m]))
+          /
+          clamp_min(sum(rate(paymentgateway_http_requests_total[2m])), 0.001) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PaymentGateway 5xx error rate above 5%"
+          description: "More than 5% of HTTP requests returned 5xx over the last 2 minutes."
+
+      - alert: PaymentGatewayHighLatencyP99
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum(rate(paymentgateway_http_request_duration_ms_bucket[2m])) by (le)
+          ) > 500
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PaymentGateway p99 latency exceeds 500ms"
+          description: "Estimated p99 HTTP latency has stayed above 500ms for 2 minutes."
+
+      - alert: PaymentGatewayRateLimitSpike
+        expr: rate(paymentgateway_rate_limit_exceeded_total[2m]) > 5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated HTTP 429 rate-limit rejections"
+          description: "More than 5 requests/sec are being rejected by Redis sliding-window rate limits."
