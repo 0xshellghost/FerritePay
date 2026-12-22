@@ -242,6 +242,75 @@ impl RateLimiter {
             }
         }
     }
+
+    pub async fn get_cached_auth_key(
+        &self,
+        key_hash: &str,
+    ) -> Option<(String, Option<uuid::Uuid>)> {
+        let mut conn = self.connection().await.ok()?;
+        let cache_key = format!("auth:key:{key_hash}");
+        match redis::cmd("GET")
+            .arg(&cache_key)
+            .query_async::<Option<String>>(&mut conn)
+            .await
+        {
+            Ok(Some(raw)) => {
+                let (prefix, scope) = raw.split_once('|')?;
+                let merchant_id = if scope == "*" {
+                    None
+                } else {
+                    Some(uuid::Uuid::parse_str(scope).ok()?)
+                };
+                Some((prefix.to_string(), merchant_id))
+            }
+            Ok(None) => None,
+            Err(_) => {
+                self.clear_connection().await;
+                None
+            }
+        }
+    }
+
+    pub async fn cache_auth_key(
+        &self,
+        key_hash: &str,
+        key_prefix: &str,
+        merchant_id: Option<uuid::Uuid>,
+    ) {
+        let Ok(mut conn) = self.connection().await else {
+            return;
+        };
+        let cache_key = format!("auth:key:{key_hash}");
+        let scope = merchant_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "*".to_string());
+        let val = format!("{key_prefix}|{scope}");
+        if redis::cmd("SETEX")
+            .arg(&cache_key)
+            .arg(30u64)
+            .arg(&val)
+            .query_async::<()>(&mut conn)
+            .await
+            .is_err()
+        {
+            self.clear_connection().await;
+        }
+    }
+
+    pub async fn evict_cached_auth_key(&self, key_hash: &str) {
+        let Ok(mut conn) = self.connection().await else {
+            return;
+        };
+        let cache_key = format!("auth:key:{key_hash}");
+        if redis::cmd("DEL")
+            .arg(&cache_key)
+            .query_async::<u64>(&mut conn)
+            .await
+            .is_err()
+        {
+            self.clear_connection().await;
+        }
+    }
 }
 
 #[cfg(test)]

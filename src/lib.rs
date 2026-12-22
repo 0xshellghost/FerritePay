@@ -11,7 +11,7 @@ use axum::{
     extract::State,
     http::StatusCode,
     middleware::{from_fn, from_fn_with_state},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use middleware::AuthConfig;
 use providers::AcquirerRouter;
@@ -53,6 +53,12 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/merchants/{merchant_id}/webhook",
             put(api::upsert_merchant_webhook),
         )
+        .route(
+            "/v1/api-keys",
+            get(api::list_api_keys).post(api::create_api_key),
+        )
+        .route("/v1/api-keys/{id}", delete(api::revoke_api_key))
+        .route("/v1/audit-logs", get(api::list_audit_logs))
         .route_layer(from_fn_with_state(
             state.clone(),
             middleware::rate_limit_requests,

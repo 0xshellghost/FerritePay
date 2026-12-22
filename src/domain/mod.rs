@@ -172,6 +172,45 @@ pub struct OutboxEvent {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreateApiKeyRequest {
+    pub name: String,
+    pub merchant_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct ApiKeySummary {
+    pub id: Uuid,
+    pub name: String,
+    pub key_prefix: String,
+    pub merchant_id: Option<Uuid>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreateApiKeyResponse {
+    pub key: ApiKeySummary,
+    pub raw_token: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct AuditLogRecord {
+    pub id: Uuid,
+    pub actor_key_id: String,
+    pub action: String,
+    pub resource_id: Option<Uuid>,
+    pub metadata: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PaymentsPage {
+    pub items: Vec<Payment>,
+    pub next_cursor: Option<String>,
+}
+
 #[derive(Error, Debug)]
 pub enum AppError {
     #[error("Missing required header: {0}")]

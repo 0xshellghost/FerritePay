@@ -7,7 +7,7 @@ use axum::{
 use std::{collections::HashMap, env, sync::Arc, time::Instant};
 use uuid::Uuid;
 
-use crate::{AppState, domain::AppError, rate_limit::RateLimitDecision};
+use crate::{AppState, db, domain::AppError, rate_limit::RateLimitDecision};
 
 #[derive(Debug, Clone)]
 pub struct AuthPrincipal {
@@ -19,6 +19,7 @@ pub struct AuthPrincipal {
 pub struct AuthConfig {
     /// Maps API key token -> optional restricted merchant UUID (`None` = unrestricted key).
     keys: Arc<HashMap<String, Option<Uuid>>>,
+    db_auth_enabled: bool,
 }
 
 impl AuthConfig {
@@ -27,6 +28,11 @@ impl AuthConfig {
             Ok(raw) => Self::parse(&raw),
             Err(_) => Self::default(),
         }
+    }
+
+    pub fn with_db_auth(mut self, enabled: bool) -> Self {
+        self.db_auth_enabled = enabled;
+        self
     }
 
     /// Parses comma-separated `token` or `token:merchant_uuid` entries.
@@ -56,11 +62,16 @@ impl AuthConfig {
         }
         Self {
             keys: Arc::new(keys),
+            db_auth_enabled: false,
         }
     }
 
     pub fn is_enabled(&self) -> bool {
         !self.keys.is_empty()
+    }
+
+    pub fn db_auth_enabled(&self) -> bool {
+        self.db_auth_enabled
     }
 
     pub fn verify(&self, token: &str) -> Option<AuthPrincipal> {
@@ -94,21 +105,55 @@ pub async fn require_api_key(
     mut req: Request,
     next: Next,
 ) -> Result<Response, AppError> {
-    if !state.auth_config.is_enabled() {
+    let token_opt = extract_api_token(req.headers());
+    let static_enabled = state.auth_config.is_enabled();
+    let db_enabled = state.auth_config.db_auth_enabled();
+
+    if !static_enabled && !db_enabled {
         return Ok(next.run(req).await);
     }
 
-    let token = extract_api_token(req.headers()).ok_or_else(|| {
-        AppError::Unauthorized("Missing Authorization Bearer token or X-Api-Key".into())
-    })?;
+    if let Some(token) = token_opt {
+        if let Some(principal) = state.auth_config.verify(token) {
+            req.extensions_mut().insert(principal);
+            return Ok(next.run(req).await);
+        }
 
-    let principal = state
-        .auth_config
-        .verify(token)
-        .ok_or_else(|| AppError::Unauthorized("Invalid API key".into()))?;
+        if db_enabled {
+            let key_hash = db::auth::hash_api_token(token);
+            let db_match =
+                if let Some(cached) = state.rate_limiter.get_cached_auth_key(&key_hash).await {
+                    Some(cached)
+                } else {
+                    let found = db::auth::lookup_active_key_by_hash(&state.pool, &key_hash).await?;
+                    if let Some((ref prefix, merchant_id)) = found {
+                        state
+                            .rate_limiter
+                            .cache_auth_key(&key_hash, prefix, merchant_id)
+                            .await;
+                    }
+                    found
+                };
 
-    req.extensions_mut().insert(principal);
-    Ok(next.run(req).await)
+            if let Some((key_id, merchant_id)) = db_match {
+                req.extensions_mut().insert(AuthPrincipal {
+                    key_id,
+                    merchant_id,
+                });
+                return Ok(next.run(req).await);
+            }
+        }
+
+        return Err(AppError::Unauthorized("Invalid API key".into()));
+    }
+
+    if !static_enabled && db_enabled && !db::auth::has_active_keys(&state.pool).await? {
+        return Ok(next.run(req).await);
+    }
+
+    Err(AppError::Unauthorized(
+        "Missing Authorization Bearer token or X-Api-Key".into(),
+    ))
 }
 
 pub async fn rate_limit_requests(
@@ -219,6 +264,23 @@ pub fn ensure_merchant_access(
     Ok(())
 }
 
+pub fn ensure_admin_access(principal: Option<&AuthPrincipal>) -> Result<(), AppError> {
+    if let Some(p) = principal
+        && p.merchant_id.is_some()
+    {
+        return Err(AppError::Forbidden(
+            "Operation requires an unrestricted admin API key".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn actor_key_id(principal: Option<&AuthPrincipal>) -> String {
+    principal
+        .map(|p| p.key_id.clone())
+        .unwrap_or_else(|| "dev_open".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,12 +296,17 @@ mod tests {
         let admin = cfg.verify("sk_admin").unwrap();
         assert_eq!(admin.merchant_id, None);
         assert!(ensure_merchant_access(Some(&admin), m2).is_ok());
+        assert!(ensure_admin_access(Some(&admin)).is_ok());
 
         let scoped = cfg.verify("sk_m1").unwrap();
         assert_eq!(scoped.merchant_id, Some(m1));
         assert!(ensure_merchant_access(Some(&scoped), m1).is_ok());
         assert!(matches!(
             ensure_merchant_access(Some(&scoped), m2),
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            ensure_admin_access(Some(&scoped)),
             Err(AppError::Forbidden(_))
         ));
 

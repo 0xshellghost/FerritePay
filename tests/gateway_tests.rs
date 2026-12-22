@@ -315,6 +315,61 @@ async fn bank_webhook_rejects_missing_or_invalid_signature() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn api_key_and_audit_endpoints_enforce_rbac_and_validation() {
+    let m1 = Uuid::new_v4();
+    let m2 = Uuid::new_v4();
+    let auth = AuthConfig::parse(&format!("sk_admin, sk_m1:{m1}"));
+    let (base_url, handle) = spawn_app(build_router(lazy_state(
+        auth,
+        "http://127.0.0.1:4000".into(),
+    )))
+    .await;
+
+    let client = reqwest::Client::new();
+
+    // Scoped key cannot create an admin wildcard key -> 403 Forbidden
+    let esc_wildcard = client
+        .post(format!("{base_url}/v1/api-keys"))
+        .header("Authorization", "Bearer sk_m1")
+        .json(&json!({ "name": "escalate", "merchant_id": null }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(esc_wildcard.status(), StatusCode::FORBIDDEN);
+
+    // Scoped key cannot create another merchant's key -> 403 Forbidden
+    let esc_other = client
+        .post(format!("{base_url}/v1/api-keys"))
+        .header("Authorization", "Bearer sk_m1")
+        .json(&json!({ "name": "other", "merchant_id": m2 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(esc_other.status(), StatusCode::FORBIDDEN);
+
+    // Scoped key cannot view audit logs -> 403 Forbidden
+    let audit_denied = client
+        .get(format!("{base_url}/v1/audit-logs"))
+        .header("Authorization", "Bearer sk_m1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(audit_denied.status(), StatusCode::FORBIDDEN);
+
+    // Empty API key name rejected -> 400 Bad Request
+    let empty_name = client
+        .post(format!("{base_url}/v1/api-keys"))
+        .header("Authorization", "Bearer sk_admin")
+        .json(&json!({ "name": "   ", "merchant_id": m1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_name.status(), StatusCode::BAD_REQUEST);
+
+    handle.abort();
+}
+
 async fn setup_live_pool() -> sqlx::PgPool {
     dotenvy::dotenv().ok();
     let db_url = std::env::var("DATABASE_URL")

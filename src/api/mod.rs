@@ -1,10 +1,11 @@
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
 };
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -12,11 +13,12 @@ use crate::{
     AppState,
     db::{self, idempotency::ClaimResult},
     domain::{
-        AccountBalance, AmountActionRequest, AppError, CaptureRecord, CreatePaymentRequest,
+        AccountBalance, AmountActionRequest, ApiKeySummary, AppError, AuditLogRecord,
+        CaptureRecord, CreateApiKeyRequest, CreateApiKeyResponse, CreatePaymentRequest,
         CreatePayoutRequest, LedgerEntry, MerchantWebhookInfo, OutboxEvent, Payment, PaymentStatus,
         Payout, RefundRecord, UpsertWebhookRequest,
     },
-    middleware::{AuthPrincipal, ensure_merchant_access},
+    middleware::{AuthPrincipal, actor_key_id, ensure_admin_access, ensure_merchant_access},
     providers::{BankOutcome, BankResponse, BankStatusLookup},
     workers,
 };
@@ -820,6 +822,82 @@ pub async fn get_payment_outbox(
 
     let events = db::outbox::fetch_events_by_payment(&state.pool, payment_id).await?;
     Ok(Json(events))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LimitQuery {
+    pub limit: Option<i64>,
+}
+
+pub async fn create_api_key(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
+    Json(req): Json<CreateApiKeyRequest>,
+) -> Result<(StatusCode, Json<CreateApiKeyResponse>), AppError> {
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.len() > 128 {
+        return Err(AppError::Validation(
+            "name must be between 1 and 128 characters".into(),
+        ));
+    }
+
+    match req.merchant_id {
+        Some(target) => ensure_merchant_access(principal.as_deref(), target)?,
+        None => ensure_admin_access(principal.as_deref())?,
+    }
+
+    let created = db::auth::create_api_key(&state.pool, &name, req.merchant_id).await?;
+    let _ = db::auth::insert_audit_log(
+        &state.pool,
+        &actor_key_id(principal.as_deref()),
+        "api_key.created",
+        Some(created.key.id),
+        json!({ "name": created.key.name, "merchant_id": created.key.merchant_id }),
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn list_api_keys(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
+) -> Result<Json<Vec<ApiKeySummary>>, AppError> {
+    let filter_merchant = principal.as_ref().and_then(|p| p.merchant_id);
+    let keys = db::auth::list_api_keys(&state.pool, filter_merchant).await?;
+    Ok(Json(keys))
+}
+
+pub async fn revoke_api_key(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
+    Path(key_id): Path<Uuid>,
+) -> Result<Json<ApiKeySummary>, AppError> {
+    let caller_merchant = principal.as_ref().and_then(|p| p.merchant_id);
+    let (summary, key_hash) =
+        db::auth::revoke_api_key(&state.pool, key_id, caller_merchant).await?;
+    state.rate_limiter.evict_cached_auth_key(&key_hash).await;
+    let _ = db::auth::insert_audit_log(
+        &state.pool,
+        &actor_key_id(principal.as_deref()),
+        "api_key.revoked",
+        Some(summary.id),
+        json!({ "merchant_id": summary.merchant_id }),
+    )
+    .await;
+
+    Ok(Json(summary))
+}
+
+pub async fn list_audit_logs(
+    State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
+    Query(query): Query<LimitQuery>,
+) -> Result<Json<Vec<AuditLogRecord>>, AppError> {
+    ensure_admin_access(principal.as_deref())?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let logs = db::auth::fetch_audit_logs(&state.pool, limit).await?;
+    Ok(Json(logs))
 }
 
 #[cfg(test)]

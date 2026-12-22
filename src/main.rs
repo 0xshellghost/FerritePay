@@ -1,5 +1,5 @@
 use paymentgateway::{
-    AppState, build_router,
+    AppState, build_router, db,
     middleware::AuthConfig,
     providers::AcquirerRouter,
     rate_limit::{RateLimitConfig, RateLimiter},
@@ -47,9 +47,11 @@ async fn main() {
 
     let rate_limiter = RateLimiter::from_url(Some(&redis_url), RateLimitConfig::from_env())
         .expect("Invalid REDIS_URL");
-    let auth_config = AuthConfig::from_env();
-    if !auth_config.is_enabled() {
-        tracing::warn!("API_KEYS is not set; running in open dev auth mode");
+    let auth_config = AuthConfig::from_env().with_db_auth(true);
+    if !auth_config.is_enabled() && !db::auth::has_active_keys(&pool).await.unwrap_or(false) {
+        tracing::warn!(
+            "No API_KEYS configured and no active DB keys found; running in open dev auth mode"
+        );
     }
 
     let bank_client = AcquirerRouter::from_urls(mock_bank_url, secondary_bank_url);
