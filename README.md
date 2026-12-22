@@ -61,19 +61,19 @@ flowchart TD
     node_outboxworker -->|"delivers signed webhooks"| node_webhook
 
     %% Source links
-    click node_router "[https://github.com/0xshellghost/paymentgateway/blob/main/src/lib.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/lib.rs)"
-    click node_middleware "[https://github.com/0xshellghost/paymentgateway/blob/main/src/middleware.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/middleware.rs)"
-    click node_ratelimiter "[https://github.com/0xshellghost/paymentgateway/blob/main/src/rate_limit.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/rate_limit.rs)"
-    click node_api "[https://github.com/0xshellghost/paymentgateway/blob/main/src/api/mod.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/api/mod.rs)"
-    click node_bankclient "[https://github.com/0xshellghost/paymentgateway/blob/main/src/providers/mod.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/providers/mod.rs)"
-    click node_breaker "[https://github.com/0xshellghost/paymentgateway/blob/main/src/providers/circuit_breaker.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/providers/circuit_breaker.rs)"
-    click node_bank "[https://github.com/0xshellghost/paymentgateway/blob/main/src/bin/mock_bank.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/bin/mock_bank.rs)"
-    click node_idempotency "[https://github.com/0xshellghost/paymentgateway/blob/main/src/db/idempotency.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/db/idempotency.rs)"
-    click node_paymentdb "[https://github.com/0xshellghost/paymentgateway/blob/main/src/db/payments.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/db/payments.rs)"
-    click node_ledger "[https://github.com/0xshellghost/paymentgateway/blob/main/src/db/ledger.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/db/ledger.rs)"
-    click node_outboxdb "[https://github.com/0xshellghost/paymentgateway/blob/main/src/db/outbox.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/db/outbox.rs)"
-    click node_reconciliation "[https://github.com/0xshellghost/paymentgateway/blob/main/src/workers/reconciliation.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/workers/reconciliation.rs)"
-    click node_outboxworker "[https://github.com/0xshellghost/paymentgateway/blob/main/src/workers/outbox.rs](https://github.com/0xshellghost/paymentgateway/blob/main/src/workers/outbox.rs)"
+    click node_router "https://github.com/0xshellghost/PaymentGateway/blob/main/src/lib.rs"
+    click node_middleware "https://github.com/0xshellghost/PaymentGateway/blob/main/src/middleware.rs"
+    click node_ratelimiter "https://github.com/0xshellghost/PaymentGateway/blob/main/src/rate_limit.rs"
+    click node_api "https://github.com/0xshellghost/PaymentGateway/blob/main/src/api/mod.rs"
+    click node_bankclient "https://github.com/0xshellghost/PaymentGateway/blob/main/src/providers/mod.rs"
+    click node_breaker "https://github.com/0xshellghost/PaymentGateway/blob/main/src/providers/circuit_breaker.rs"
+    click node_bank "https://github.com/0xshellghost/PaymentGateway/blob/main/src/bin/mock_bank.rs"
+    click node_idempotency "https://github.com/0xshellghost/PaymentGateway/blob/main/src/db/idempotency.rs"
+    click node_paymentdb "https://github.com/0xshellghost/PaymentGateway/blob/main/src/db/payments.rs"
+    click node_ledger "https://github.com/0xshellghost/PaymentGateway/blob/main/src/db/ledger.rs"
+    click node_outboxdb "https://github.com/0xshellghost/PaymentGateway/blob/main/src/db/outbox.rs"
+    click node_reconciliation "https://github.com/0xshellghost/PaymentGateway/blob/main/src/workers/reconciliation.rs"
+    click node_outboxworker "https://github.com/0xshellghost/PaymentGateway/blob/main/src/workers/outbox.rs"
 
     %% Styling
     classDef external fill:#e0e7ff,stroke:#4f46e5,stroke-width:1.5px,color:#312e81
@@ -301,7 +301,7 @@ Measured locally with `SQLX_OFFLINE=true cargo run --release --offline --example
 | `POST /v1/payments` | 400 | 400 | 0 | 1,005.4 | 9.17 | 13.89 | 90.85 | 115.77 | 153.88 |
 | `auth + capture + ledger` | 400 | 400 | 0 | 141.8 | 22.39 | 33.11 | 538.18 | 724.62 | 893.15 |
 
-*(In `auth + capture + ledger`, all 20 concurrent workers captured against the same single `merchant`, `platform_fees_USD`, and `clearing_bank_USD` rows—demonstrating realistic hot-account `FOR UPDATE` contention that scales further with sharded internal fee/clearing accounts.)*
+*(In `auth + capture + ledger`, all 20 concurrent workers captured against the same single `merchant`, `platform_fees_USD`, and `clearing_bank_USD` rows, which shows hot-account `FOR UPDATE` contention; sharding internal fee/clearing accounts removes that bottleneck.)*
 
 ## Running Tests & CI
 

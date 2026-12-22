@@ -145,7 +145,6 @@ async fn auth_middleware_enforces_401_and_403_before_database() {
 
     let client = reqwest::Client::new();
 
-    // Missing token -> 401 with X-Request-Id preserved
     let missing = client
         .post(format!("{base_url}/v1/payments"))
         .json(&json!({ "merchant_id": m1, "amount": 1000, "currency": "USD" }))
@@ -155,7 +154,6 @@ async fn auth_middleware_enforces_401_and_403_before_database() {
     assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
     assert!(missing.headers().get("x-request-id").is_some());
 
-    // Invalid token -> 401
     let bad = client
         .post(format!("{base_url}/v1/payments"))
         .header("Authorization", "Bearer wrong_key")
@@ -165,7 +163,6 @@ async fn auth_middleware_enforces_401_and_403_before_database() {
         .unwrap();
     assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
 
-    // Valid token scoped to m1, but requesting m2 -> 403 Forbidden before touching DB
     let forbidden = client
         .post(format!("{base_url}/v1/payments"))
         .header("Authorization", "Bearer sk_m1")
@@ -176,7 +173,6 @@ async fn auth_middleware_enforces_401_and_403_before_database() {
         .unwrap();
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 
-    // Valid token via X-Api-Key missing Idempotency-Key -> 400 Bad Request
     let missing_idem = client
         .post(format!("{base_url}/v1/payments"))
         .header("X-Api-Key", "sk_m1")
@@ -332,7 +328,6 @@ async fn api_key_and_audit_endpoints_enforce_rbac_and_validation() {
 
     let client = reqwest::Client::new();
 
-    // Scoped key cannot create an admin wildcard key -> 403 Forbidden
     let esc_wildcard = client
         .post(format!("{base_url}/v1/api-keys"))
         .header("Authorization", "Bearer sk_m1")
@@ -342,7 +337,6 @@ async fn api_key_and_audit_endpoints_enforce_rbac_and_validation() {
         .unwrap();
     assert_eq!(esc_wildcard.status(), StatusCode::FORBIDDEN);
 
-    // Scoped key cannot create another merchant's key -> 403 Forbidden
     let esc_other = client
         .post(format!("{base_url}/v1/api-keys"))
         .header("Authorization", "Bearer sk_m1")
@@ -352,7 +346,6 @@ async fn api_key_and_audit_endpoints_enforce_rbac_and_validation() {
         .unwrap();
     assert_eq!(esc_other.status(), StatusCode::FORBIDDEN);
 
-    // Scoped key cannot view audit logs -> 403 Forbidden
     let audit_denied = client
         .get(format!("{base_url}/v1/audit-logs"))
         .header("Authorization", "Bearer sk_m1")
@@ -361,7 +354,6 @@ async fn api_key_and_audit_endpoints_enforce_rbac_and_validation() {
         .unwrap();
     assert_eq!(audit_denied.status(), StatusCode::FORBIDDEN);
 
-    // Empty API key name rejected -> 400 Bad Request
     let empty_name = client
         .post(format!("{base_url}/v1/api-keys"))
         .header("Authorization", "Bearer sk_admin")
@@ -387,7 +379,6 @@ async fn payments_cursor_and_outbox_operator_rbac_and_validation() {
 
     let client = reqwest::Client::new();
 
-    // Scoped key cannot filter payments for another merchant -> 403 Forbidden
     let other_merchant = client
         .get(format!("{base_url}/v1/payments?merchant_id={m2}"))
         .header("Authorization", "Bearer sk_m1")
@@ -396,7 +387,6 @@ async fn payments_cursor_and_outbox_operator_rbac_and_validation() {
         .unwrap();
     assert_eq!(other_merchant.status(), StatusCode::FORBIDDEN);
 
-    // Malformed cursor -> 400 Bad Request before hitting DB
     let bad_cursor = client
         .get(format!("{base_url}/v1/payments?cursor=bad_cursor"))
         .header("Authorization", "Bearer sk_admin")
@@ -405,7 +395,6 @@ async fn payments_cursor_and_outbox_operator_rbac_and_validation() {
         .unwrap();
     assert_eq!(bad_cursor.status(), StatusCode::BAD_REQUEST);
 
-    // Scoped key cannot inspect or replay dead-letter outbox -> 403 Forbidden
     let outbox_denied = client
         .get(format!("{base_url}/v1/outbox?status=DEAD_LETTER"))
         .header("Authorization", "Bearer sk_m1")
@@ -542,7 +531,6 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
     let merchant_id = Uuid::new_v4();
     let idem_key = format!("e2e-{}", Uuid::new_v4());
 
-    // 1. Authorize
     let created = client
         .post(format!("{gw_url}/v1/payments"))
         .header("Idempotency-Key", &idem_key)
@@ -555,7 +543,6 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
     assert_eq!(payment.status, PaymentStatus::Authorized);
     assert_eq!(payment.currency, "USD");
 
-    // 2. Idempotent replay
     let replay = client
         .post(format!("{gw_url}/v1/payments"))
         .header("Idempotency-Key", &idem_key)
@@ -567,7 +554,6 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
     let replayed: Payment = replay.json().await.unwrap();
     assert_eq!(replayed.id, payment.id);
 
-    // 3. Payload mismatch -> 422
     let mismatch = client
         .post(format!("{gw_url}/v1/payments"))
         .header("Idempotency-Key", &idem_key)
@@ -577,7 +563,6 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
         .unwrap();
     assert_eq!(mismatch.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    // 4. Capture -> CAPTURED + double-entry ledger (10_000 debit = 9_800 + 200 credit)
     let captured_resp = client
         .post(format!("{gw_url}/v1/payments/{}/capture", payment.id))
         .send()
@@ -608,7 +593,6 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
     assert_eq!(balances.len(), 1);
     assert_eq!(balances[0].balance, 9_800);
 
-    // 5. Refund -> REFUNDED + net balance returns to 0
     let refunded_resp = client
         .post(format!("{gw_url}/v1/payments/{}/refund", payment.id))
         .send()
@@ -626,7 +610,6 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
         .unwrap();
     assert_eq!(after_refund[0].balance, 0);
 
-    // 6. Partial capture + two partial refunds clear remaining balance with zero fee drift
     let partial_pay: Payment = client
         .post(format!("{gw_url}/v1/payments"))
         .header("Idempotency-Key", format!("partial-{}", Uuid::new_v4()))
@@ -707,7 +690,6 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
         .unwrap();
     assert_eq!(after_partial_refund[0].balance, 0);
 
-    // 7. Void an authorized payment before capture
     let to_void: Payment = client
         .post(format!("{gw_url}/v1/payments"))
         .header("Idempotency-Key", format!("void-{}", Uuid::new_v4()))
@@ -728,7 +710,6 @@ async fn e2e_authorize_capture_ledger_and_refund_lifecycle() {
     let voided: Payment = voided_resp.json().await.unwrap();
     assert_eq!(voided.status, PaymentStatus::Voided);
 
-    // 8. Capture proceeds into a merchant payout and prevent overdrafts
     let settled_for_payout: Payment = client
         .post(format!("{gw_url}/v1/payments"))
         .header("Idempotency-Key", format!("pay-out-{}", Uuid::new_v4()))
@@ -857,7 +838,6 @@ async fn e2e_reconciliation_and_outbox_delivery_and_dead_letter() {
     let (gw_url, gw_handle) = spawn_app(build_router(state)).await;
     let client = reqwest::Client::new();
 
-    // 1. Register working webhook and trigger 500 on /authorize -> 202 PENDING
     let merchant_ok = Uuid::new_v4();
     client
         .put(format!("{gw_url}/v1/merchants/{merchant_ok}/webhook"))
@@ -878,7 +858,6 @@ async fn e2e_reconciliation_and_outbox_delivery_and_dead_letter() {
     let pending: Payment = resp.json().await.unwrap();
     assert_eq!(pending.status, PaymentStatus::Pending);
 
-    // 2. Run reconciliation immediately (stale_after = 0s)
     let recon_cfg = ReconciliationConfig {
         poll_interval: Duration::from_secs(1),
         stale_after: Duration::ZERO,
@@ -891,7 +870,6 @@ async fn e2e_reconciliation_and_outbox_delivery_and_dead_letter() {
         .unwrap();
     assert!(settled >= 1);
 
-    // 3. Replaying POST /v1/payments refreshes cached 202 -> 201 AUTHORIZED
     let replayed = client
         .post(format!("{gw_url}/v1/payments"))
         .header("Idempotency-Key", &idem_key)
@@ -903,7 +881,6 @@ async fn e2e_reconciliation_and_outbox_delivery_and_dead_letter() {
     let after_recon: Payment = replayed.json().await.unwrap();
     assert_eq!(after_recon.status, PaymentStatus::Authorized);
 
-    // 4. Outbox delivers signed webhook
     let outbox_cfg = OutboxConfig {
         max_retries: 2,
         base_backoff_secs: 1,
@@ -932,7 +909,6 @@ async fn e2e_reconciliation_and_outbox_delivery_and_dead_letter() {
             .any(|(ev, sig)| ev == "payment.authorized" && sig.starts_with("sha256="))
     );
 
-    // 5. Failing webhook retries and enters DEAD_LETTER
     let merchant_fail = Uuid::new_v4();
     client
         .put(format!("{gw_url}/v1/merchants/{merchant_fail}/webhook"))
@@ -983,7 +959,6 @@ async fn e2e_reconciliation_and_outbox_delivery_and_dead_letter() {
     );
     assert!(fail_hits.load(Ordering::SeqCst) >= 2);
 
-    // 6. Operator can inspect and replay dead-letter events and cursor-paginate payments
     let dl_list: Vec<OutboxEvent> = client
         .get(format!("{gw_url}/v1/outbox?status=DEAD_LETTER&limit=50"))
         .send()

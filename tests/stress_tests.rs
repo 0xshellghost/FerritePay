@@ -93,7 +93,6 @@ async fn concurrent_router_failover_and_metrics_stay_consistent() {
         )),
     ]);
 
-    // Concurrently hammer AcquirerRouter failover + affinity across 32 tasks
     let mut set = JoinSet::new();
     for _ in 0..32 {
         let r = router.clone();
@@ -111,7 +110,6 @@ async fn concurrent_router_failover_and_metrics_stay_consistent() {
     assert_eq!(sec_auth_hits.load(Ordering::SeqCst), 32);
     assert_eq!(sec_cap_hits.load(Ordering::SeqCst), 32);
 
-    // Concurrently hit Axum router endpoints and verify metrics tally matches 100%
     let pool = PgPoolOptions::new()
         .acquire_timeout(Duration::from_millis(200))
         .connect_lazy("postgres://postgres:postgres@127.0.0.1:54321/paymentgateway")
@@ -199,7 +197,7 @@ async fn stress_concurrent_idempotency_captures_payouts_and_ledger_invariant() {
     let (gw_url, gw_handle) = spawn_app(build_router(state)).await;
     let client = reqwest::Client::new();
 
-    // 1. 16-way concurrent idempotency collision on the same key must create only 1 payment
+    // 16-way collision on the same key must only create one payment
     let merchant_id = Uuid::new_v4();
     let collision_key = format!("storm-{}", Uuid::new_v4());
     let mut idem_set = JoinSet::new();
@@ -235,7 +233,7 @@ async fn stress_concurrent_idempotency_captures_payouts_and_ledger_invariant() {
     assert!(!settled_ids.is_empty());
     assert!(settled_ids.windows(2).all(|w| w[0] == w[1]));
 
-    // 2. 10 concurrent authorizations + captures + payouts on the same merchant account
+    // 10 concurrent authorizations + captures on the same merchant account
     let mut pay_set = JoinSet::new();
     for idx in 0..10 {
         let c = client.clone();
@@ -295,7 +293,7 @@ async fn stress_concurrent_idempotency_captures_payouts_and_ledger_invariant() {
     }
     assert_eq!(paid_count, 3);
 
-    // 3. Global double-entry & materialized balance invariant check across entire DB
+    // Global double-entry & materialized balance invariant check across entire DB
     let imbalance: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(CASE WHEN direction = 'DEBIT' THEN amount ELSE -amount END), 0)::BIGINT FROM ledger_entries",
     )
